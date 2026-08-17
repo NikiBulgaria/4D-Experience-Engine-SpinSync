@@ -550,14 +550,14 @@ class TestModePanel(QWidget):
                     self.test_relays = {rid: False
                                         for rid in self.test_relays}
                     self._apply_relays()
-                self._refresh_trigger_views()
+                self._update_trigger_status()
                 return
 
             for trig in s.sorted_triggers():
                 if not trig.has_fired and pos >= trig.timestamp:
                     trig.has_fired = True
                     self._apply_trigger(trig)
-                    self._refresh_trigger_views()
+                    self._update_trigger_status()
         else:
             self.play_btn.setText("\u25b6  PLAY")
 
@@ -586,7 +586,7 @@ class TestModePanel(QWidget):
             self._evaluate_relays_at(trim_start)
         self.player.play()
         self.play_btn.setText("\u23f8  PAUSE")
-        self._refresh_trigger_views()
+        self._update_trigger_status()
 
     def scrub_to(self, seconds: float):
         """ScrubTo port — full-clip scrubbing with state re-evaluation."""
@@ -611,7 +611,7 @@ class TestModePanel(QWidget):
         for t in s.triggers:
             if t.timestamp <= seconds:
                 t.has_fired = True
-        self._refresh_trigger_views()
+        self._update_trigger_status()
 
     def _jump_to_in(self):
         s = self._scenario()
@@ -702,17 +702,18 @@ class TestModePanel(QWidget):
             self.trim_sync_cb()
 
     def _refresh_trigger_views(self):
+        """Full rebuild: table rows *and* the jump-to-trigger chip row.
+
+        Only call this when the trigger list itself changed shape (added,
+        deleted, re-sorted, or a new clip loaded). Scrubbing and live
+        playback used to call this on every single tick -- clear_layout()
+        tearing down and rebuilding every jump chip dozens of times a second
+        while you dragged the playhead is exactly what looked like the whole
+        panel "glitching and trying to resize itself". Those hot paths now
+        call _update_trigger_status() instead, which only repaints.
+        """
         s = self._scenario()
         triggers = s.sorted_triggers() if (s and self.test_mode_active) else []
-
-        next_idx = None
-        for i, t in enumerate(triggers):
-            if not t.has_fired and t.timestamp > self.test_scrub_time:
-                next_idx = i
-                break
-        self.timeline.set_triggers(triggers, next_idx)
-        if s is not None:
-            self.timeline.set_trim(s.start_time, s.end_time)
 
         self.trigger_table.setRowCount(len(triggers))
         for i, t in enumerate(triggers):
@@ -720,16 +721,6 @@ class TestModePanel(QWidget):
                                        QTableWidgetItem(f"{t.timestamp:7.2f}s"))
             self.trigger_table.setItem(
                 i, 1, QTableWidgetItem(t.label(self.cfg.esp.relays)))
-            if t.has_fired and t.timestamp <= self.test_scrub_time:
-                item = QTableWidgetItem("\u2713  FIRED")
-                item.setForeground(QColor("#43d17c"))
-            elif i == next_idx:
-                item = QTableWidgetItem("\u25b6  NEXT")
-                item.setForeground(QColor("#ffb04a"))
-            else:
-                item = QTableWidgetItem("\u2014 pending")
-                item.setForeground(QColor("#7f8694"))
-            self.trigger_table.setItem(i, 2, item)
 
         # jump chips
         clear_layout(self.jump_row)
@@ -742,6 +733,43 @@ class TestModePanel(QWidget):
                                 self.scrub_to(ts))
             self.jump_row.addWidget(btn)
         self.jump_row.addStretch(1)
+
+        self._update_trigger_status()
+
+    def _update_trigger_status(self):
+        """Cheap per-tick refresh: playhead, FIRED/NEXT/pending text, timeline
+        repaint. No widgets are created or destroyed, so this is safe to call
+        on every scrub and every playback frame."""
+        s = self._scenario()
+        triggers = s.sorted_triggers() if (s and self.test_mode_active) else []
+
+        next_idx = None
+        for i, t in enumerate(triggers):
+            if not t.has_fired and t.timestamp > self.test_scrub_time:
+                next_idx = i
+                break
+        self.timeline.set_triggers(triggers, next_idx)
+        if s is not None:
+            self.timeline.set_trim(s.start_time, s.end_time)
+
+        if self.trigger_table.rowCount() != len(triggers):
+            # Table structure is stale (shouldn't normally happen outside a
+            # full rebuild) -- rebuild properly rather than risk writing
+            # status text into the wrong row.
+            self._refresh_trigger_views()
+            return
+
+        for i, t in enumerate(triggers):
+            if t.has_fired and t.timestamp <= self.test_scrub_time:
+                item = QTableWidgetItem("\u2713  FIRED")
+                item.setForeground(QColor("#43d17c"))
+            elif i == next_idx:
+                item = QTableWidgetItem("\u25b6  NEXT")
+                item.setForeground(QColor("#ffb04a"))
+            else:
+                item = QTableWidgetItem("\u2014 pending")
+                item.setForeground(QColor("#7f8694"))
+            self.trigger_table.setItem(i, 2, item)
 
     # =====================================================================
     def shutdown(self):
