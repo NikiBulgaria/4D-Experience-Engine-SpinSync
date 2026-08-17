@@ -445,8 +445,21 @@ class TestModePanel(QWidget):
             "color:#06282b; background:#35c5d0; border-radius:8px;"
             "padding:2px 10px; font-weight:800; font-size:11px;")
         self.name_label.setText(f"[TEST]  {scenario.wheel_label}")
+        # Loading the new clip's trims into these spin boxes used to fire
+        # valueChanged on the IN box before the OUT box had been updated, so
+        # _trim_edited() read the OUTGOING clip's still-displayed OUT value
+        # and wrote it straight into the incoming scenario's end_time --
+        # permanently, since `scenario` is the same live object _trim_edited
+        # mutates, so the OUT box's own setValue() right below just re-read
+        # and "confirmed" the corrupted number instead of correcting it.
+        # Block signals for both, exactly like refresh_from_scenario() does,
+        # so switching clips can never bleed one video's trim into another's.
+        self.in_spin.blockSignals(True)
+        self.out_spin.blockSignals(True)
         self.in_spin.setValue(scenario.start_time)
         self.out_spin.setValue(scenario.end_time)
+        self.in_spin.blockSignals(False)
+        self.out_spin.blockSignals(False)
         self._tick_timer.start()
         self.log.emit(f"[TestMode] Loaded '{scenario.wheel_label}'  "
                       f"IN:{scenario.start_time:.2f}s  "

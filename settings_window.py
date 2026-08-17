@@ -423,6 +423,12 @@ class PlaylistTab(QWidget):
 
     def _trigger_edit(self, trig: HardwareTrigger, attr: str, value):
         setattr(trig, attr, value)
+        if attr == "timestamp" and self.test_panel.test_mode_active:
+            # Dragging a trigger's time to somewhere behind the playhead must
+            # not make it fire itself on the very next frame -- re-arm it
+            # against "now" exactly like scrubbing does, instead of leaving
+            # whatever has_fired it happened to have from its old position.
+            trig.has_fired = value <= self.test_panel.test_scrub_time
         self.test_panel.refresh_from_scenario()
         self.changed.emit()
 
@@ -438,10 +444,20 @@ class PlaylistTab(QWidget):
         s = self.scenario()
         if s is None:
             return
-        t = self.test_panel.test_scrub_time if self.test_panel.test_mode_active else 0.0
+        active = self.test_panel.test_mode_active
+        t = self.test_panel.test_scrub_time if active else 0.0
         first = self.cfg.esp.relays[0].id if self.cfg.esp.relays else "r1"
-        s.triggers.append(HardwareTrigger(timestamp=round(t, 2),
-                                          relay_id=first, state=True))
+        new_trig = HardwareTrigger(timestamp=round(t, 2), relay_id=first, state=True)
+        # A trigger created at (or behind) the current playhead used to be
+        # born with has_fired=False, so the very next frame of live playback
+        # saw "not fired yet, and we're already past its timestamp" and
+        # fired it on the spot -- flipping whatever relay is first in the
+        # list ON, before you had touched the relay/state dropdowns at all.
+        # It should sit inert, like any trigger the playhead has already
+        # gone by, until playback or a scrub genuinely reaches it.
+        if active:
+            new_trig.has_fired = True
+        s.triggers.append(new_trig)
         self._rebuild_triggers()
         self.test_panel.refresh_from_scenario()
         self.changed.emit()
