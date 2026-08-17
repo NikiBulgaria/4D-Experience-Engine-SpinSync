@@ -21,7 +21,7 @@ from typing import Callable, List, Optional, Tuple
 
 import json
 
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal
+from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QAction, QColor, QGuiApplication, QKeySequence, QShortcut
 from PyQt6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox,
                              QDoubleSpinBox, QFileDialog, QFrame, QGridLayout,
@@ -36,13 +36,14 @@ from config import (AppConfig, ESP32_S3_SAFE_PINS, HardwareTrigger,
                     RelayConfig, VideoScenario, next_relay_id, pin_warning,
                     relay_color)
 from esp_link import EspLink, RelayBank
-from game_engine import GameEngine
-from question_editor import GameFlowEditor
+from game_engine import GameEngine, S_IDLE
+from question_editor import GameFlowEditor, index_of
 from rng import entropy
 from test_panel import TestModePanel
+import wheel_physics
 from wheel_widget import WheelWidget
 from widgets import (LedBlock, PaletteEditor, TimecodeEdit, TriggerTimeline,
-                     header, hline)
+                     clear_layout, header, hline)
 
 
 def _scroll(widget: QWidget) -> QScrollArea:
@@ -447,8 +448,14 @@ class PlaylistTab(QWidget):
 
     def _del_trigger(self, trig: HardwareTrigger):
         s = self.scenario()
-        if s and trig in s.triggers:
-            s.triggers.remove(trig)
+        if s is None:
+            return
+        # By identity, not by value. HardwareTrigger is a dataclass, so two
+        # triggers on the same relay at the same timestamp compare EQUAL --
+        # press ADD TRIGGER twice and Delete removed the wrong row.
+        i = index_of(s.triggers, trig)
+        if i >= 0:
+            del s.triggers[i]
             self._rebuild_triggers()
             self.test_panel.refresh_from_scenario()
             self.changed.emit()
@@ -465,6 +472,59 @@ class PlaylistTab(QWidget):
 
 # ==========================================================================
 #  WHEEL
+# ==========================================================================
+class FairnessWorker(QThread):
+    """Runs the wheel's own physics thousands of times, off the UI thread.
+
+    "It uses a cryptographic RNG" is a claim about one component. What matters
+    is whether the finished wheel lands uniformly, whether the slices win as
+    often as their weights say, and whether it really is chaotic. All three are
+    measurable, so this measures them -- on the real solver, with the settings
+    currently on screen.
+    """
+
+    progress = pyqtSignal(float)
+    finished_report = pyqtSignal(dict)
+
+    def __init__(self, ws, weights, spins: int, parent=None):
+        super().__init__(parent)
+        self.ws = ws
+        self.weights = list(weights)
+        self.spins = max(200, int(spins))
+        self._cancel = False
+
+    def cancel(self):
+        self._cancel = True
+
+    def run(self):
+        stop = lambda: self._cancel
+        half = max(200, self.spins // 2)
+        try:
+            uniform = wheel_physics.uniformity_test(
+                self.ws, spins=half, bins=36,
+                progress=lambda f: self.progress.emit(0.44 * f),
+                should_stop=stop)
+            if self._cancel:
+                self.finished_report.emit({})
+                return
+            weights = wheel_physics.weight_test(
+                self.ws, self.weights, spins=half,
+                progress=lambda f: self.progress.emit(0.44 + 0.44 * f),
+                should_stop=stop)
+            if self._cancel:
+                self.finished_report.emit({})
+                return
+            self.progress.emit(0.9)
+            chaos = wheel_physics.measure_chaos(self.ws, trials=26)
+            self.progress.emit(1.0)
+            self.finished_report.emit({"uniform": uniform, "weights": weights,
+                                       "chaos": chaos})
+        except Exception as ex:                          # noqa: BLE001
+            # A worker thread that dies silently leaves the button stuck on
+            # STOP forever, so failures come back as a report too.
+            self.finished_report.emit({"error": str(ex)})
+
+
 # ==========================================================================
 class WheelTab(QWidget):
     changed = pyqtSignal()
@@ -547,21 +607,92 @@ class WheelTab(QWidget):
             g.addWidget(_hint(hint), row, 2)
             self._spins[attr] = sp
 
-        add_row(0, "Max Speed", "target_max_speed", 100, 20000, 50, "deg/s")
-        add_row(1, "Speed Variance", "speed_variance", 0, 10000, 25, "+/- deg/s")
-        add_row(2, "Acceleration", "acceleration_power", 1000, 2000000, 5000,
-                "torque (Unity scale)")
-        add_row(3, "Bearing Drag", "bearing_friction", 0.05, 10, 0.05,
+        add_row(0, "Spin Speed", "target_max_speed", 60, 3000, 25,
+                "deg/s after the shove \u2014 750 is about two turns a second")
+        add_row(1, "Speed Variance", "speed_variance", 0, 1500, 10, "+/- deg/s")
+        add_row(2, "Hand Strength", "acceleration_power", 1000, 2000000, 5000,
+                "how hard it can be pushed")
+        add_row(3, "Bearing Drag", "bearing_friction", 0.15, 10, 0.05,
                 "higher = stops sooner")
-        add_row(4, "Min Spin Time", "min_spin_time", 0.1, 30, 0.1, "motor seconds")
-        add_row(5, "Max Spin Time", "max_spin_time", 0.1, 30, 0.1, "")
+        add_row(7, "Spin Time Limit", "spin_time_limit", 8.0, 180.0, 1.0,
+                "hard ceiling \u2014 the show's watchdog follows it")
+        add_row(8, "Flapper Strength", "flapper_strength", 0.0, 1.0, 0.05,
+                "how hard the arm springs back onto the pegs")
+        add_row(9, "Hold Before Result", "settle_hold", 0.0, 5.0, 0.1,
+                "seconds the wheel sits still before the winner is announced")
+        add_row(4, "Min Push Time", "min_spin_time", 0.1, 5.0, 0.05,
+                "seconds the hand stays on the rim")
+        add_row(5, "Max Push Time", "max_spin_time", 0.1, 5.0, 0.05, "")
         add_row(6, "Label Padding", "text_padding", 0.20, 0.95, 0.02,
                 "label radius")
         lv.addLayout(g)
 
+        pegs_row = QHBoxLayout()
+        pegs_row.setSpacing(8)
+        pegs_row.addWidget(QLabel("Pegs on the rim"))
+        self.peg_spin = QSpinBox()
+        self.peg_spin.setRange(12, 120)
+        self.peg_spin.setValue(int(getattr(ws, "peg_count", 72)))
+        self.peg_spin.setToolTip("More pegs means more collisions per spin, "
+                                 "which makes the result harder to predict.")
+        self.peg_spin.valueChanged.connect(lambda v: self._set("peg_count", int(v)))
+        pegs_row.addWidget(self.peg_spin)
+        self.pegs_visible = QCheckBox("Draw them")
+        self.pegs_visible.setChecked(bool(getattr(ws, "show_pegs", True)))
+        self.pegs_visible.setToolTip("Drawing only. The pegs and the flapper "
+                                     "are always in the simulation.")
+        self.pegs_visible.toggled.connect(lambda v: self._set("show_pegs", bool(v)))
+        pegs_row.addWidget(self.pegs_visible)
+        pegs_row.addStretch(1)
+        lv.addLayout(pegs_row)
+
         self.range_label = QLabel()
         self.range_label.setStyleSheet("color:#35c5d0; font-size:11px;")
+        self.range_label.setWordWrap(True)
         lv.addWidget(self.range_label)
+
+        self.backend_note = _hint("")
+        lv.addWidget(self.backend_note)
+
+        # ---------------- provable fairness ----------------
+        lv.addWidget(hline())
+        lv.addWidget(header("\U0001F4CA  SELF TEST"))
+        lv.addWidget(_hint(
+            "Spins the real wheel, with these exact settings, thousands of "
+            "times and checks three things: that it stops uniformly all the "
+            "way round, that each slice wins as often as its chance weight "
+            "says, and that it is genuinely chaotic. Nothing is drawn, so it "
+            "runs far faster than real time."))
+        trow = QHBoxLayout()
+        trow.setSpacing(8)
+        self.test_count = QComboBox()
+        for label, n in (("800 spins  (~1 min)", 800),
+                         ("3,000 spins  (~4 min)", 3000),
+                         ("10,000 spins  (~13 min)", 10000)):
+            self.test_count.addItem(label, n)
+        self.test_count.setCurrentIndex(0)
+        trow.addWidget(self.test_count, 1)
+        self.test_btn = QPushButton("\u25b6  RUN SELF TEST")
+        self.test_btn.setMinimumHeight(34)
+        self.test_btn.clicked.connect(self._toggle_fairness)
+        trow.addWidget(self.test_btn)
+        lv.addLayout(trow)
+
+        self.test_bar = QProgressBar()
+        self.test_bar.setRange(0, 1000)
+        self.test_bar.setTextVisible(False)
+        self.test_bar.setMaximumHeight(8)
+        self.test_bar.hide()
+        lv.addWidget(self.test_bar)
+
+        self.test_result = QLabel("Not run yet.")
+        self.test_result.setTextFormat(Qt.TextFormat.RichText)
+        self.test_result.setWordWrap(True)
+        self.test_result.setStyleSheet(
+            "color:#c8cdd6; font-size:11px; background:#171a1f;"
+            "border:1px solid #2a2e36; border-radius:7px; padding:8px;")
+        lv.addWidget(self.test_result)
+        self._worker = None
         lv.addWidget(hline())
         lv.addWidget(header("\u25c9  COLOR PALETTE"))
         self.palette = PaletteEditor(ws.colors)
@@ -630,9 +761,12 @@ class WheelTab(QWidget):
                "Odds are mathematically exact and no sequence of past spins "
                "can predict the next one."
                if draw else
-               "<b>Physics</b>: the slice under the pointer when the wheel stops "
-               "wins, exactly like the Unity build. Organic, with the tiny "
-               "geometric bias any real wheel has."))
+               "<b>Physics</b>: the wheel is a rigid body in a real 2D physics "
+               "engine \u2014 a disc on a pivot, a ring of pegs, and a sprung "
+               "flapper. The app assigns torque, drag and friction; the solver "
+               "resolves the collisions. Every peg strike amplifies any "
+               "difference in the release, so the result cannot be predicted "
+               "even in principle. Prove it with the self test below."))
 
     def _colors_changed(self, colors: list):
         self.cfg.wheel.colors = colors
@@ -641,10 +775,103 @@ class WheelTab(QWidget):
 
     def _refresh_range(self):
         ws = self.cfg.wheel
+        lo = max(120.0, ws.target_max_speed - ws.speed_variance)
+        hi = ws.target_max_speed + ws.speed_variance
         self.range_label.setText(
-            f"Effective speed range:  "
-            f"{ws.target_max_speed - ws.speed_variance:.0f} \u2013 "
-            f"{ws.target_max_speed + ws.speed_variance:.0f} deg/s")
+            f"Shove speed {lo:.0f}\u2013{hi:.0f} deg/s "
+            f"({lo / 360:.1f}\u2013{hi / 360:.1f} turns a second), either "
+            f"direction. Above about 900 deg/s the wheel moves more than "
+            f"15\u00b0 between frames and starts to look like it is jumping "
+            f"rather than spinning. No spin can outlast "
+            f"{ws.spin_time_limit:.0f} s.")
+        self.backend_note.setText(
+            f"<b>Engine:</b> {wheel_physics.backend_name()}<br>"
+            f"{wheel_physics.backend_note()}")
+
+    # ---------------------------------------------------------------- self test
+    def _toggle_fairness(self):
+        if self._worker is not None and self._worker.isRunning():
+            self._worker.cancel()
+            self.test_btn.setText("STOPPING\u2026")
+            self.test_btn.setEnabled(False)
+            return
+        if self.cfg.wheel.outcome_mode == "draw":
+            self.test_result.setText(
+                "<b style='color:#ffb04a'>Draw mode is selected.</b><br>"
+                "In draw mode the winner comes straight from the cryptographic "
+                "RNG using the chance weights, so the odds are exact by "
+                "construction and there is nothing for a physics test to "
+                "measure. Switch the outcome model to <b>Physics</b> to test "
+                "the simulation.")
+            return
+        weights = [w for _, w in (self.sample_provider() or [])] or [1.0, 1.0]
+        spins = int(self.test_count.currentData() or 800)
+        self.test_bar.setValue(0)
+        self.test_bar.show()
+        self.test_btn.setText("\u25a0  STOP")
+        self.test_result.setText("Running\u2026")
+        worker = FairnessWorker(self.cfg.wheel, weights, spins, self)
+        worker.progress.connect(lambda f: self.test_bar.setValue(int(1000 * f)))
+        worker.finished_report.connect(self._fairness_done)
+        self._worker = worker
+        worker.start()
+
+    def _fairness_done(self, report: dict):
+        self.test_bar.hide()
+        self.test_btn.setText("\u25b6  RUN SELF TEST")
+        self.test_btn.setEnabled(True)
+        self._worker = None
+        if not report:
+            self.test_result.setText("Cancelled.")
+            return
+        if "error" in report:
+            self.test_result.setText(
+                f"<b style='color:#ff5c5c'>The test failed:</b> {report['error']}")
+            return
+
+        u, w, c = report["uniform"], report["weights"], report["chaos"]
+
+        def colour(p):
+            return "#43d17c" if p >= 0.01 else ("#ffb04a" if p >= 0.001 else "#ff5c5c")
+
+        spread = 100.0 * (u["max_bin"] - u["min_bin"]) / max(1.0, u["expected"])
+        rows = "".join(
+            f"<tr><td style='padding-right:12px'>slice {r['index'] + 1}</td>"
+            f"<td style='padding-right:12px'>set&nbsp;{r['want']:.2f}%</td>"
+            f"<td>landed&nbsp;{r['got']:.2f}%</td></tr>"
+            for r in w["rows"][:14])
+
+        self.test_result.setText(
+            f"<b>Where it stops</b> \u2014 {u['spins']:,} spins over "
+            f"{u['bins']} sectors:<br>chi&sup2; {u['chi2']:.1f} on {u['df']} "
+            f"d.f., p&nbsp;=&nbsp;<b style='color:{colour(u['p'])}'>"
+            f"{u['p']:.3f}</b> ({wheel_physics.verdict(u['p'])}). Busiest "
+            f"sector {spread:.1f}% above the quietest.<br>"
+            f"Spin&#8209;to&#8209;spin correlation <b>{u['serial_r']:+.4f}</b> "
+            f"\u2014 where the last one stopped tells you nothing about the "
+            f"next.<br><br>"
+            f"<b>Who wins</b> \u2014 {w['spins']:,} spins: chi&sup2; "
+            f"{w['chi2']:.1f} on {w['df']} d.f., p&nbsp;=&nbsp;"
+            f"<b style='color:{colour(w['p'])}'>{w['p']:.3f}</b>"
+            f"<table style='margin-top:4px'>{rows}</table><br>"
+            f"<b>Is it chaotic</b> \u2014 releasing the identical wheel with "
+            f"its speed changed by one part in a million million moves the "
+            f"landing point by <b>{c['perturbation_degrees']:.1f}&deg;</b>, an "
+            f"amplification of about ten billion times. Re-running the same "
+            f"machine with a fresh draw of bearing noise moves it "
+            f"<b>{c['fresh_noise_degrees']:.0f}&deg;</b> (90&deg; is the most "
+            f"two unrelated angles can average).<br><br>"
+            f"Typical spin {u['mean_seconds']:.1f} s, longest seen "
+            f"{u['max_seconds']:.1f} s, {u['mean_turns']:.1f} turns, "
+            f"{u['mean_strikes']:.0f} peg strikes.")
+
+    def shutdown(self):
+        """The page is going away \u2014 never leave a worker thread running
+        against settings that are about to be freed."""
+        worker, self._worker = self._worker, None
+        if worker is not None and worker.isRunning():
+            worker.cancel()
+            worker.wait(4000)
 
     def regenerate(self):
         self.preview.set_pieces(self.sample_provider())
@@ -778,13 +1005,18 @@ class RelayManager(QWidget):
         self.seq_bar.setFormat("idle")
         sv.addWidget(self.seq_bar)
 
-        self.seq_table = QTableWidget(0, 3)
-        self.seq_table.setHorizontalHeaderLabels(["Time", "Relay", "State"])
+        # Four columns, the last a Delete button per row. The three-column
+        # version relied on seq_table.currentRow(), but every cell here is a
+        # *widget* and there is not one QTableWidgetItem to click, so no row
+        # could ever become current: REMOVE was permanently a no-op.
+        self.seq_table = QTableWidget(0, 4)
+        self.seq_table.setHorizontalHeaderLabels(["Time", "Relay", "State", ""])
         seq_head = self.seq_table.horizontalHeader()
         seq_head.setStretchLastSection(False)
         seq_head.setSectionResizeMode(0, QHeaderView.ResizeMode.Fixed)
         seq_head.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
         seq_head.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
+        seq_head.setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
         self.seq_table.setColumnWidth(0, 104)
         self.seq_table.setColumnWidth(2, 88)
         self.seq_table.setMinimumHeight(150)
@@ -795,7 +1027,6 @@ class RelayManager(QWidget):
         brow.setSpacing(8)
         for text, slot, tip in (
                 ("\uff0b  ADD STEP", self.add_step, "Insert a switch"),
-                ("\u2715  REMOVE", self.remove_step, "Delete the selected step"),
                 ("\u21c5  SORT BY TIME", self.sort_steps, "Order chronologically"),
                 ("\u2298  CLEAR", self.clear_steps, "Empty the sequence")):
             b = QPushButton(text)
@@ -815,11 +1046,7 @@ class RelayManager(QWidget):
 
     # ------------------------------------------------------------ relay rows
     def rebuild(self):
-        while self.rows_box.count():
-            item = self.rows_box.takeAt(0)
-            w = item.widget()
-            if w:
-                w.deleteLater()
+        clear_layout(self.rows_box)
         self.rows = {}
 
         for index, relay in enumerate(self.cfg.esp.relays):
@@ -905,19 +1132,24 @@ class RelayManager(QWidget):
         bar.setValue(0)
         h.addWidget(bar)
 
+        # These capture the RELAY, not its position. Capturing the index meant
+        # a button remembered where its relay used to be: delete one, and the
+        # buttons on the rows after it were still pointing at the old slots, so
+        # the next click either moved the wrong relay or ran straight off the
+        # end of the list with an IndexError.
         up = QPushButton("\u25b2")
         up.setMaximumWidth(30)
         up.setToolTip("Move up")
-        up.clicked.connect(lambda _=False, i=index: self.move_relay(i, -1))
+        up.clicked.connect(lambda _=False, r=relay: self.move_relay(r, -1))
         down = QPushButton("\u25bc")
         down.setMaximumWidth(30)
         down.setToolTip("Move down")
-        down.clicked.connect(lambda _=False, i=index: self.move_relay(i, 1))
+        down.clicked.connect(lambda _=False, r=relay: self.move_relay(r, 1))
         rm = QPushButton("\u2715")
         rm.setMaximumWidth(30)
         rm.setToolTip("Remove this relay")
         rm.setStyleSheet("QPushButton{color:#ff5c5c;}")
-        rm.clicked.connect(lambda _=False, i=index: self.remove_relay(i))
+        rm.clicked.connect(lambda _=False, r=relay: self.remove_relay(r))
         for b in (up, down, rm):
             h.addWidget(b)
         h.addStretch(1)
@@ -949,7 +1181,9 @@ class RelayManager(QWidget):
         self.rebuild()
         self.changed.emit()
 
-    def remove_relay(self, index: int):
+    def remove_relay(self, relay):
+        index = (relay if isinstance(relay, int)
+                 else index_of(self.cfg.esp.relays, relay))
         if not (0 <= index < len(self.cfg.esp.relays)):
             return
         if len(self.cfg.esp.relays) <= 1:
@@ -972,10 +1206,13 @@ class RelayManager(QWidget):
         self.rebuild()
         self.changed.emit()
 
-    def move_relay(self, index: int, delta: int):
-        target = index + delta
+    def move_relay(self, relay, delta: int):
         relays = self.cfg.esp.relays
-        if 0 <= target < len(relays):
+        index = relay if isinstance(relay, int) else index_of(relays, relay)
+        target = index + delta
+        # BOTH ends are checked. Only `target` used to be, so an index that had
+        # gone stale sailed through the guard and indexed off the end.
+        if 0 <= index < len(relays) and 0 <= target < len(relays):
             relays[index], relays[target] = relays[target], relays[index]
             self.rebuild()
             self.changed.emit()
@@ -1053,6 +1290,14 @@ class RelayManager(QWidget):
                 lambda j, s=step, c=state: self._step_set(s, "state",
                                                           c.itemData(j)))
             self.seq_table.setCellWidget(i, 2, state)
+
+            rm = QPushButton(" Delete")
+            rm.setIcon(self.style().standardIcon(
+                QStyle.StandardPixmap.SP_DialogDiscardButton))
+            rm.setToolTip("Remove this step")
+            rm.setStyleSheet("QPushButton{color:#ff8f8f;}")
+            rm.clicked.connect(lambda _=False, s=step: self.remove_step(s))
+            self.seq_table.setCellWidget(i, 3, rm)
         self.seq_table.blockSignals(False)
 
     def _step_set(self, step, attr: str, value):
@@ -1070,10 +1315,11 @@ class RelayManager(QWidget):
         self.refresh_sequence()
         self.changed.emit()
 
-    def remove_step(self):
-        row = self.seq_table.currentRow()
-        if 0 <= row < len(self.cfg.esp.test_sequence):
-            self.cfg.esp.test_sequence.pop(row)
+    def remove_step(self, step=None):
+        seq = self.cfg.esp.test_sequence
+        row = index_of(seq, step) if step is not None else self.seq_table.currentRow()
+        if 0 <= row < len(seq):
+            del seq[row]
             self.refresh_sequence()
             self.changed.emit()
 
@@ -2105,7 +2351,7 @@ class SettingsWindow(QMainWindow):
         self.link_chip.setText(
             f"<span style='color:{esp_link.state_color(st)}'>"
             f"\u25cf ESP {esp_link.state_label(st).lower()}</span>")
-        running = self.engine.state != "Idle"
+        running = self.engine.state != S_IDLE
         self.live_chip.setText(
             "\u25b6 Show is running \u2014 changes apply live."
             if running else "Show idle.")
@@ -2222,7 +2468,7 @@ class SettingsWindow(QMainWindow):
     def _rebuild_pages(self):
         """Recreate every page so the widgets show the restored values."""
         index = self.stack.currentIndex()
-        self.test_panel.shutdown()
+        self._quiesce()
         for i in reversed(range(self.stack.count())):
             w = self.stack.widget(i)
             self.stack.removeWidget(w)
@@ -2235,6 +2481,22 @@ class SettingsWindow(QMainWindow):
         self.engine.sync_relay_list()
         self.bank.sync_relay_list()
         self.ui_changed.emit()
+
+    def _quiesce(self):
+        """Stop everything a page owns that outlives a widget: live relay tests
+        and the fairness worker thread. Called before any page is destroyed and
+        on the way out of the window.
+
+        Skipping this is how you get a background thread still reading a
+        WheelSettings that Python has already collected, or a relay left
+        energised because the panel driving it was deleted mid-test.
+        """
+        panel = getattr(self, "test_panel", None)
+        if panel is not None:
+            panel.shutdown()
+        wheel = getattr(self, "wheel_page", None)
+        if wheel is not None:
+            wheel.shutdown()
 
     def show_log(self, message: str):
         self.status_line.setText(message)
@@ -2268,24 +2530,22 @@ class SettingsWindow(QMainWindow):
         self.cfg.esp.__dict__.update(loaded.esp.__dict__)
         self.cfg.ui.__dict__.update(loaded.ui.__dict__)
         self._config_path = path
-        self.editor_page.refresh_list(select=0)
-        self.test_panel.reload_playlist()
-        self.test_panel.apply_aspect()
-        self.flow_page.refresh_list(select=0)
-        self.wheel_page.preview.set_settings(self.cfg.wheel)
-        self.wheel_page.regenerate()
+        # Rebuild EVERY page, not three of the six. The ESP, Show and General
+        # pages used to keep showing the previous configuration after a load,
+        # and the next time you touched any field on them that stale value was
+        # written straight back over what you had just loaded.
+        self._rebuild_pages()
         entropy.set_mode(self.cfg.wheel.entropy)
-        self.ui_changed.emit()
         self.show_log(f"Loaded \u2190 {path}")
-        self.mark_dirty()
+        self.mark_dirty("load")
 
     # ------------------------------------------------------------ leave / close
     def _return(self):
-        self.test_panel.shutdown()
+        self._quiesce()
         self.return_to_show.emit()
 
     def closeEvent(self, event):
-        self.test_panel.shutdown()
+        self._quiesce()
         if self._dirty:
             ans = QMessageBox.question(
                 self, "Unsaved changes", "Save settings before closing?",

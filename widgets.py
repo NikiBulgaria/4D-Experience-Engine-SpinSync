@@ -32,6 +32,35 @@ def trigger_color(trig, relays) -> QColor:
     return c
 
 
+def clear_layout(layout) -> None:
+    """Empty a layout and retire every widget in it, safely.
+
+    The usual `takeAt(0)` + `deleteLater()` leaves each widget still parented,
+    still visible and still connected for however long it takes the event loop
+    to reach the deferred delete. Anything that arrives in that window -- a
+    queued click, a timer, a signal from the model -- is delivered to a widget
+    whose Python object may already have been collected, and that does not
+    raise: it segfaults.
+
+    Detaching and hiding first closes the window. `setParent(None)` hands
+    ownership back to Python and takes the widget out of the hierarchy so no
+    event can reach it; `deleteLater()` then frees it whenever the loop is
+    ready, which is still the only safe moment to free a widget you may be
+    standing inside the signal handler of.
+    """
+    while layout.count():
+        item = layout.takeAt(0)
+        widget = item.widget()
+        if widget is not None:
+            widget.hide()
+            widget.setParent(None)
+            widget.deleteLater()
+            continue
+        child = item.layout()
+        if child is not None:
+            clear_layout(child)
+
+
 def header(text: str) -> QLabel:
     lbl = QLabel(text)
     lbl.setStyleSheet("color:#35c5d0; font-weight:800; letter-spacing:1px;"
@@ -271,11 +300,7 @@ class PaletteEditor(QWidget):
         self._rebuild()
 
     def _rebuild(self):
-        while self._row.count():
-            item = self._row.takeAt(0)
-            w = item.widget()
-            if w:
-                w.deleteLater()
+        clear_layout(self._row)
         for i, c in enumerate(self.colors):
             btn = QPushButton()
             btn.setFixedSize(34, 26)

@@ -20,10 +20,26 @@ from PyQt6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDoubleSpinBox,
 from config import (ANSWER_EFFECTS, GameAnswer, GameQuestion, QUESTION_MODES,
                     balance_weights, effective_shares,
                     VideoScenario, build_video_question)
-from widgets import header
+from widgets import clear_layout, header
 
 # provider returns the live playlist so combos and the auto-builder stay in sync
 PlaylistProvider = Callable[[], List[VideoScenario]]
+
+
+def index_of(items: list, wanted) -> int:
+    """Where is THIS object in the list — by identity, not by value.
+
+    GameAnswer and HardwareTrigger are dataclasses, so they get a generated
+    __eq__ and two answers with the same label, chance and effect compare
+    EQUAL. list.index(), list.remove() and `in` all go by equality, so pressing
+    ADD ANSWER twice and deleting the second one deleted the FIRST, and moving
+    one of a matching pair reordered the wrong row. Every lookup that means
+    "this particular row's object" has to be by identity.
+    """
+    for i, item in enumerate(items):
+        if item is wanted:
+            return i
+    return -1
 
 _EFFECT_LABELS = {
     "None": "None",
@@ -257,12 +273,19 @@ class AnswerRow(QFrame):
             self.sub_btn.setStyleSheet("")
 
     def _edit_sub(self):
-        if self.answer.sub_question is None:
+        created = self.answer.sub_question is None
+        if created:
             self.answer.sub_question = GameQuestion(text="New Sub-Question",
                                                     log_name="SubQ")
         dlg = SubQuestionDialog(self.answer, self.playlist, self)
         dlg.changed.connect(self.changed.emit)
         dlg.exec()
+        # Opening the dialog and closing it again used to leave an EMPTY
+        # sub-question attached, and the show would then load a question with no
+        # answers and sit on SPINNING until the watchdog gave up.
+        sub = self.answer.sub_question
+        if created and sub is not None and not sub.answers:
+            self.answer.sub_question = None
         self._refresh_sub_btn()
         self.changed.emit()
 
@@ -277,6 +300,7 @@ class QuestionForm(QWidget):
         super().__init__(parent)
         self.playlist = playlist
         self.question: Optional[GameQuestion] = None
+        self._rows: List[AnswerRow] = []
 
         root = QVBoxLayout(self)
         root.setContentsMargins(14, 12, 14, 12)
@@ -366,15 +390,14 @@ class QuestionForm(QWidget):
         self._rebuild_answers()
 
     def _rebuild_answers(self):
-        while self.answers_box.count():
-            item = self.answers_box.takeAt(0)
-            w = item.widget()
-            if w:
-                w.deleteLater()
+        clear_layout(self.answers_box)
+        # Cleared before the early return, not after it: leaving the old list in
+        # place meant _rows still referenced rows whose C++ side had just been
+        # scheduled for deletion.
+        self._rows = []
         if self.question is None:
             self.answers_header.setText("ANSWERS (0)")
             return
-        self._rows = []
         total = len(self.question.answers)
         for index, a in enumerate(self.question.answers):
             row = AnswerRow(a, self.playlist)
@@ -405,9 +428,8 @@ class QuestionForm(QWidget):
         if self.question is None or not self.balance_check.isChecked():
             self._refresh_odds()
             return
-        try:
-            index = self.question.answers.index(row.answer)
-        except ValueError:
+        index = index_of(self.question.answers, row.answer)
+        if index < 0:
             return
         balance_weights(self.question.answers, index)
         for other in self._rows:
@@ -452,18 +474,21 @@ class QuestionForm(QWidget):
         self.changed.emit()
 
     def _delete_answer(self, row: AnswerRow):
-        if self.question and row.answer in self.question.answers:
-            self.question.answers.remove(row.answer)
+        if self.question is None:
+            return
+        i = index_of(self.question.answers, row.answer)
+        if i >= 0:
+            del self.question.answers[i]
             self._rebuild_answers()
             self.changed.emit()
 
     def _move_answer(self, row: AnswerRow, delta: int):
-        if not self.question:
+        if self.question is None:
             return
         lst = self.question.answers
-        i = lst.index(row.answer)
+        i = index_of(lst, row.answer)
         j = i + delta
-        if 0 <= j < len(lst):
+        if i >= 0 and 0 <= j < len(lst):
             lst[i], lst[j] = lst[j], lst[i]
             self._rebuild_answers()
             self.changed.emit()

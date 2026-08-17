@@ -144,24 +144,34 @@ def main() -> int:
 
     # shutdown ---------------------------------------------------------------
     def cleanup():
+        """Nothing here may raise: this is the last chance to de-energise the
+        hardware, so each step is protected on its own rather than letting the
+        first failure skip the rest."""
+        for step in (engine.stop_all, bank.all_off):
+            try:
+                step()
+            except Exception as ex:                       # noqa: BLE001
+                print(f"[Shutdown] {step.__name__} failed: {ex}")
         try:
-            engine.stop_all()
-            bank.all_off()
-            # push the two OFF packets out immediately, bypassing rate limits
+            # An explicit OFF per relay, at CRITICAL, so it jumps the queue and
+            # goes out even if a sequence was mid-flight.
             for relay in cfg.esp.relays:
                 link.request_command("SetRelay", PRIORITY_CRITICAL,
                                      relay.pin, 0)
-            link.flush()
+            link.flush()          # every packet, not the first eight
+        except Exception as ex:                           # noqa: BLE001
+            print(f"[Shutdown] Could not push the OFF commands: {ex}")
+        try:
             link.stop()
-        except Exception:
-            pass
+        except Exception as ex:                           # noqa: BLE001
+            print(f"[Shutdown] Could not close the link: {ex}")
 
     app.aboutToQuit.connect(cleanup)
     signal.signal(signal.SIGINT, lambda *_: app.quit())
     # let the interpreter notice Ctrl+C in the terminal
     keepalive = QTimer()
-    keepalive.start(300)
     keepalive.timeout.connect(lambda: None)
+    keepalive.start(300)
 
     return app.exec()
 

@@ -1,41 +1,70 @@
-"""Adaptiveness audit: what still refuses to shrink, and where."""
-import pathlib, re
+"""Adaptiveness audit: what still refuses to shrink, and where.
+
+Run:  python ui_audit.py
+
+Fixed widths and large minimum widths are what stop a settings page from
+working on a small screen, so this lists them and checks that every table
+declares a resize policy.
+
+(This file did not parse at all until now: it had a backslash inside an
+f-string expression, which is a syntax error on Python 3.10 and 3.11, so
+`python ui_audit.py` died before printing a single line. The patterns are built
+as plain strings first, which is legal everywhere and easier to read.)
+"""
+
+from __future__ import annotations
+
+import pathlib
+import re
 
 FILES = ["settings_window.py", "test_panel.py", "question_editor.py",
-         "widgets.py", "show_window.py"]
+         "widgets.py", "show_window.py", "wheel_widget.py"]
 
-fixed, tables, scrolls, margins, minw = [], [], [], [], []
+RE_FIXED = re.compile(r"setFixedWidth\((\d+)\)")
+RE_MINW = re.compile(r"setMinimumWidth\((\d+)\)")
+RE_ZERO_MARGIN = re.compile(r"setContentsMargins\(0, 0, 0, 0\)")
+RE_TABLE = re.compile(r"QTableWidget\(\d")
+RE_RESIZE_MODE = re.compile(r"setSectionResizeMode\(")
+RE_SCROLL = re.compile(r"QScrollArea\(")
 
-for name in FILES:
-    p = pathlib.Path(name)
-    if not p.exists():
-        continue
-    text = p.read_text()
-    lines = text.splitlines()
-    for n, line in enumerate(lines, 1):
-        s = line.strip()
-        m = re.search(r"setFixedWidth\((\d+)\)", s)
-        if m and int(m.group(1)) > 100:
-            fixed.append(f"{name}:{n}  {s[:66]}")
-        m = re.search(r"setMinimumWidth\((\d+)\)", s)
-        if m and int(m.group(1)) >= 200:
-            minw.append(f"{name}:{n}  {s[:66]}")
-        if re.search(r"setContentsMargins\(0, 0, 0, 0\)", s):
-            margins.append(f"{name}:{n}")
-    # every QTableWidget should configure resize modes
-    n_tables = len(re.findall(r"QTableWidget\(\d", text))
-    n_modes = len(re.findall(r"setSectionResizeMode\(", text))
-    if n_tables:
-        tables.append(f"{name}: {n_tables} table(s), {n_modes} resize-mode call(s)")
-    # scroll areas present?
-    scrolls.append(f"{name}: {len(re.findall(r'QScrollArea\(', text))} scroll area(s)")
 
-print("=== WIDGETS THAT STILL CANNOT SHRINK (fixed width > 100) ===")
-print("\n".join("  " + f for f in fixed) if fixed else "  none")
-print("\n=== LARGE MINIMUM WIDTHS (>= 200) ===")
-print("\n".join("  " + f for f in minw) if minw else "  none")
-print("\n=== TABLE RESIZE POLICY ===")
-print("\n".join("  " + t for t in tables))
-print("\n=== SCROLL AREAS PER MODULE ===")
-print("\n".join("  " + s for s in scrolls))
-print(f"\n=== ZERO-MARGIN LAYOUTS: {len(margins)} (fine for nested holders) ===")
+def main() -> int:
+    fixed, tables, scrolls, margins, minw = [], [], [], [], []
+
+    for name in FILES:
+        path = pathlib.Path(__file__).parent / name
+        if not path.exists():
+            continue
+        text = path.read_text(encoding="utf-8")
+        for n, line in enumerate(text.splitlines(), 1):
+            s = line.strip()
+            m = RE_FIXED.search(s)
+            if m and int(m.group(1)) > 100:
+                fixed.append(f"{name}:{n}  {s[:66]}")
+            m = RE_MINW.search(s)
+            if m and int(m.group(1)) >= 200:
+                minw.append(f"{name}:{n}  {s[:66]}")
+            if RE_ZERO_MARGIN.search(s):
+                margins.append(f"{name}:{n}")
+        n_tables = len(RE_TABLE.findall(text))
+        n_modes = len(RE_RESIZE_MODE.findall(text))
+        if n_tables:
+            tables.append(f"{name}: {n_tables} table(s), "
+                          f"{n_modes} resize-mode call(s)")
+        scrolls.append(f"{name}: {len(RE_SCROLL.findall(text))} scroll area(s)")
+
+    def block(title, rows, empty="none"):
+        print(f"\n=== {title} ===")
+        print("\n".join("  " + r for r in rows) if rows else f"  {empty}")
+
+    block("WIDGETS THAT STILL CANNOT SHRINK (fixed width > 100)", fixed)
+    block("LARGE MINIMUM WIDTHS (>= 200)", minw)
+    block("TABLE RESIZE POLICY", tables)
+    block("SCROLL AREAS PER MODULE", scrolls)
+    print(f"\n=== ZERO-MARGIN LAYOUTS: {len(margins)} "
+          f"(fine for nested holders) ===")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

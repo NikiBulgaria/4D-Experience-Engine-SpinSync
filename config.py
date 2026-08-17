@@ -243,14 +243,38 @@ class GameQuestion:
 @dataclass
 class WheelSettings:
     # Same names as the Unity inspector (WheelController.cs).
-    # Speeds in deg/s. acceleration_power / kick use the Unity numbers and are
-    # divided by UNITY_TORQUE_DIVISOR when integrated (see wheel_widget.py).
-    target_max_speed: float = 1600.0
-    speed_variance: float = 500.0
-    acceleration_power: float = 200000.0
-    bearing_friction: float = 1.4
-    min_spin_time: float = 1.5
-    max_spin_time: float = 4.0
+    # Speeds in deg/s. acceleration_power keeps the Unity number and is divided
+    # by UNITY_TORQUE_DIVISOR before being handed to the solver as a torque.
+    # PHYSICAL units now. The wheel is a 1.5 m, 20 kg disc and these describe
+    # how it is actually spun, so the numbers mean something you could measure:
+    #   target_max_speed   peak speed after the shove, deg/s. 750 is a little
+    #                      over two turns a second, which is a hard human spin.
+    #   min/max_spin_time  how long the hand stays on the rim, in seconds.
+    #   bearing_friction   one knob scaling dry friction, oil drag and air drag
+    #                      together, so "coasts for longer" stays intuitive.
+    # A spin on these defaults runs about 12 s and makes 5 turns.
+    physics_version: int = 2
+    target_max_speed: float = 750.0
+    speed_variance: float = 220.0
+    acceleration_power: float = 200000.0    # legacy scale; caps the hand torque
+    bearing_friction: float = 1.0
+    min_spin_time: float = 0.35
+    max_spin_time: float = 0.8
+    # Hard ceiling on one spin, in seconds. The simulation brakes into this and
+    # force-settles at it, so it is a real guarantee rather than a hope, and the
+    # show's "the wheel never answered" watchdog is sized from the same number.
+    # They used to be independent, which is how a legitimate 18.8 s spin ended
+    # up being cut off by a 17 s watchdog roughly once in a hundred.
+    spin_time_limit: float = 35.0
+    # The physical machine. More pegs means more collisions and a more chaotic
+    # result; the flapper strength sets how hard the arm springs back onto them.
+    peg_count: int = 48
+    flapper_strength: float = 0.5
+    # How long the wheel is left visibly at rest before the winner is announced.
+    # Without this the show moved on while the wheel still looked like it was
+    # settling, which reads as the result having been decided in advance.
+    settle_hold: float = 0.7       # 0..1
+    show_pegs: bool = True              # drawing only; the physics always has them
     text_padding: float = 0.62          # label radius as a fraction of wheel radius
     # Outcome model:
     #   "physics" -> the slice under the pointer when the wheel stops wins
@@ -260,8 +284,10 @@ class WheelSettings:
     #                lands on it. Mathematically exact odds, unpredictable.
     outcome_mode: str = "physics"       # physics | draw
     entropy: str = "system"             # system (os.urandom CSPRNG) | fast
-    draw_min_time: float = 4.0          # "draw" mode spin duration window
-    draw_max_time: float = 9.0
+    # "draw" mode spin duration window. Matched to how long the physics wheel
+    # now takes, so switching outcome model does not change the show's pacing.
+    draw_min_time: float = 8.0
+    draw_max_time: float = 14.0
     draw_min_turns: int = 3
     draw_max_turns: int = 7
     colors: List[str] = field(default_factory=lambda: [
@@ -277,6 +303,12 @@ class WheelSettings:
             "bearing_friction": self.bearing_friction,
             "min_spin_time": self.min_spin_time,
             "max_spin_time": self.max_spin_time,
+            "spin_time_limit": self.spin_time_limit,
+            "physics_version": int(self.physics_version),
+            "peg_count": int(self.peg_count),
+            "flapper_strength": self.flapper_strength,
+            "settle_hold": self.settle_hold,
+            "show_pegs": bool(self.show_pegs),
             "text_padding": self.text_padding,
             "outcome_mode": self.outcome_mode, "entropy": self.entropy,
             "draw_min_time": self.draw_min_time, "draw_max_time": self.draw_max_time,
@@ -288,18 +320,60 @@ class WheelSettings:
     @staticmethod
     def from_dict(d) -> "WheelSettings":
         w = WheelSettings()
-        for k in ("target_max_speed", "speed_variance", "acceleration_power",
-                  "bearing_friction", "min_spin_time", "max_spin_time", "text_padding"):
-            if k in d:
-                setattr(w, k, float(d[k]))
+
+        def num(key, lo, hi, default):
+            try:
+                return max(lo, min(hi, float(d.get(key, default))))
+            except (TypeError, ValueError):
+                return default
+
+        # Every value is clamped on the way in. A settings.json edited by hand,
+        # or written by an older build, must not be able to produce a wheel that
+        # cannot finish or a solver that blows up.
+        # Settings written before the wheel became a real physical simulation
+        # are not merely differently tuned, they are in different units: a
+        # "speed" of 1600 meant nothing in particular then and means four and a
+        # half turns a second now, which is fast enough to strobe on screen
+        # rather than look like rotation. Rescaling them would be guesswork, so
+        # the physics block is reset to the new defaults and everything the user
+        # actually chose -- colours, odds, outcome model, draw timings -- is
+        # kept untouched.
+        try:
+            version = int(d.get("physics_version", 1))
+        except (TypeError, ValueError):
+            version = 1
+        w.physics_version = 2
+        if version >= 2:
+            w.target_max_speed = num("target_max_speed", 50.0, 5000.0, 750.0)
+            w.speed_variance = num("speed_variance", 0.0, 2000.0, 220.0)
+            w.acceleration_power = num("acceleration_power", 1000.0, 2000000.0, 200000.0)
+            w.bearing_friction = num("bearing_friction", 0.15, 10.0, 1.0)
+            w.min_spin_time = num("min_spin_time", 0.1, 5.0, 0.35)
+            w.max_spin_time = num("max_spin_time", 0.1, 5.0, 0.8)
+            w.spin_time_limit = num("spin_time_limit", 8.0, 180.0, 35.0)
+            w.flapper_strength = num("flapper_strength", 0.0, 1.0, 0.5)
+            w.settle_hold = num("settle_hold", 0.0, 5.0, 0.7)
+            try:
+                w.peg_count = max(12, min(120, int(d.get("peg_count", 48))))
+            except (TypeError, ValueError):
+                w.peg_count = 48
+        w.text_padding = num("text_padding", 0.2, 0.95, 0.62)
+        w.show_pegs = bool(d.get("show_pegs", True))
+
         w.outcome_mode = str(d.get("outcome_mode", "physics"))
         if w.outcome_mode not in ("physics", "draw"):
             w.outcome_mode = "physics"
         w.entropy = str(d.get("entropy", "system"))
-        w.draw_min_time = float(d.get("draw_min_time", 4.0))
-        w.draw_max_time = float(d.get("draw_max_time", 9.0))
-        w.draw_min_turns = int(d.get("draw_min_turns", 3))
-        w.draw_max_turns = int(d.get("draw_max_turns", 7))
+        if w.entropy not in ("system", "fast"):
+            w.entropy = "system"
+        if version >= 2:
+            w.draw_min_time = num("draw_min_time", 0.5, 90.0, 8.0)
+            w.draw_max_time = num("draw_max_time", 0.5, 90.0, 14.0)
+        try:
+            w.draw_min_turns = max(1, min(40, int(d.get("draw_min_turns", 3))))
+            w.draw_max_turns = max(1, min(60, int(d.get("draw_max_turns", 7))))
+        except (TypeError, ValueError):
+            w.draw_min_turns, w.draw_max_turns = 3, 7
         if isinstance(d.get("colors"), list) and d["colors"]:
             w.colors = [str(c) for c in d["colors"]]
         return w

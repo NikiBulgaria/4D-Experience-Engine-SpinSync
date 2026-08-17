@@ -27,8 +27,7 @@ from PyQt6.QtCore import QObject, QTimer, QUrl, pyqtSignal
 from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
 
 from rng import entropy
-from config import (AppConfig, GameAnswer, GameQuestion, VideoScenario,
-                    format_time)
+from config import AppConfig, GameAnswer, GameQuestion, VideoScenario
 
 # PlayerState port
 S_IDLE = "Idle"
@@ -51,6 +50,7 @@ class GameEngine(QObject):
     status_updated = pyqtSignal(dict)
     timecode_updated = pyqtSignal(float, float)   # elapsed, total (trim-relative)
     volume_changed = pyqtSignal(float, bool)      # volume 0-1, muted
+    speed_changed = pyqtSignal(float)             # playback rate
     playing_changed = pyqtSignal(bool)            # True while actually playing
     wheel_rebuild = pyqtSignal(list)          # [(label, weight), ...]
     spin_requested = pyqtSignal()
@@ -88,6 +88,22 @@ class GameEngine(QObject):
         self._epoch = 0                       # bump == StopAllCoroutines()
         self._current_pieces: List[Tuple[str, float]] = []
         self._current_answers: List[GameAnswer] = []
+        # A root question is "pending" from the moment it is asked until the
+        # chain that started at it finishes -- which may be several
+        # sub-questions later. active_root_index advances exactly once, when
+        # that chain completes.
+        #
+        # Getting this wrong is easy in both directions. Advancing on every
+        # answer meant a sub-question swallowed the root question after it;
+        # never advancing for sub-answers meant the flow re-asked the SAME root
+        # question forever, because the index was still pointing at it.
+        self._root_pending = False
+        # Bumped for every question. A spin that was already in flight when the
+        # flow moved on can no longer deliver its result to the wrong question.
+        self._spin_serial = 0
+        self._skips = 0
+        self._playback_rate = 1.0
+        self._seek_guard = 0.0
         self._preparing = False
         self._spin_rescued = False
         self._prepare_attempt = 0
@@ -190,8 +206,14 @@ class GameEngine(QObject):
                     self._reset_answer_counts([a.sub_question])
 
     def stop_all(self):
-        """StopAll port — cancels every pending sequence step."""
+        """StopAll port — cancels every pending sequence step.
+
+        This is also the recovery path for anything unexpected, so it has to
+        clear EVERY piece of per-run state. Anything left behind here shows up
+        later as a show that behaves strangely until the app is restarted.
+        """
         self._epoch += 1
+        self._spin_serial += 1                 # invalidate any pending spin
         self._preparing = False
         self._virtual = False
         self._virtual_paused_at = 0.0
@@ -200,6 +222,12 @@ class GameEngine(QObject):
         self._last_pos = -1.0
         self._stall_since = 0.0
         self._stall_fixes = 0
+        self._seek_guard = 0.0
+        self._root_pending = False
+        self._skips = 0
+        self.current_question = None
+        self._current_answers = []
+        self._current_pieces = []
         self._play_timer.stop()
         self._break_timer.stop()
         self.player.stop()
@@ -214,40 +242,89 @@ class GameEngine(QObject):
         self._set_state(S_IDLE)
 
     # ================================================================= QUESTIONS
-    def load_question(self, q: Optional[GameQuestion]):
+    def load_question(self, q: Optional[GameQuestion], is_root: bool = True):
+        """Put a question on the wheel and spin it.
+
+        `is_root` is what keeps the skip mechanics honest: only answering a
+        ROOT question may advance `active_root_index`. Sub-question answers
+        used to advance it too, so a flow with sub-questions quietly skipped
+        root questions that should have been asked.
+        """
         if q is None:
             self.stop_all()
             return
+
+        # Claim the root BEFORE deciding whether the question is usable. If an
+        # empty root question is skipped while the index still points at it, the
+        # skip loads the same empty question again, forever.
+        if is_root:
+            self._root_pending = True
+
+        answers = self._usable_answers(q)
+        if not answers:
+            # A wheel with no slices can never report a winner. The old build
+            # spun it anyway and sat on SPINNING until the watchdog gave up:
+            # twenty seconds of dead air in front of an audience because a
+            # question had been left empty.
+            self.log.emit(f"'{q.text}' has no usable answers — skipping it. "
+                          f"Give it at least one answer with a chance above "
+                          f"zero on the Game Flow page.")
+            self._skip_to_next_root()
+            return
+
         self.current_question = q
+        if is_root:
+            self._root_pending = True
         self._set_state(S_QUESTION_WAIT)
         self.question_text.emit(q.text)
 
-        available: List[GameAnswer] = []
-        for ans in q.answers:
-            ok = True
-            if q.mode == "RemoveOptionAfterUse":
-                if q.max_picks > 0 and ans.times_picked >= q.max_picks:
-                    ok = False
-            if ok:
-                available.append(ans)
-        if not available:                         # all exhausted -> reset
-            for ans in q.answers:
-                ans.times_picked = 0
-                available.append(ans)
-
         # Slice text follows the playlist entry's CURRENT name, so renaming a
         # video updates the wheel instead of leaving a stale "Demo Video A".
-        self._current_answers = list(available)
+        self._skips = 0                  # a question was asked: reset the guard
+        self._current_answers = answers
         self._current_pieces = [(a.resolve_label(self.cfg.playlist),
-                                 a.chance_weight) for a in available]
+                                 max(0.0, a.chance_weight)) for a in answers]
+        self.wheel_reset.emit()          # never spin a wheel that is still going
         self.wheel_rebuild.emit(list(self._current_pieces))
 
-        def _spin():                              # SpinRoutine port
+        self._spin_serial += 1
+        serial = self._spin_serial
+
+        def _spin():
+            if serial != self._spin_serial:
+                return                   # a newer question got there first
             self._set_state(S_SPINNING)
             self._spin_rescued = False
             self.spin_requested.emit()
             self._arm_spin_watchdog()
         self._later(1.0, _spin)
+
+    def _usable_answers(self, q: GameQuestion) -> List[GameAnswer]:
+        """The answers this question can actually offer right now.
+
+        Zero-weight answers are dropped: they draw a zero-width slice that the
+        pointer can never land on, so leaving them in produced a wheel whose
+        visible options did not match the ones that could win.
+        """
+        if q is None or not q.answers:
+            return []
+        pool = [a for a in q.answers if a.chance_weight > 0.0]
+        if not pool:
+            # Everything is zeroed. Rather than refuse, treat them as equal --
+            # that is what the wheel draws in this case anyway.
+            pool = list(q.answers)
+            for a in pool:
+                a.chance_weight = 100.0
+            if pool:
+                self.log.emit(f"Every answer on '{q.text}' had a zero chance — "
+                              f"treating them as equal.")
+        if q.mode == "RemoveOptionAfterUse" and q.max_picks > 0:
+            fresh = [a for a in pool if a.times_picked < q.max_picks]
+            if fresh:
+                return fresh
+            for a in pool:                        # all used up -> start again
+                a.times_picked = 0
+        return pool
 
     def on_wheel_result(self, winner_index: int):
         if self.state == S_SPINNING:
@@ -256,13 +333,14 @@ class GameEngine(QObject):
     def _process_game_answer(self, index: int):
         self._set_state(S_PROCESSING)
         q = self.current_question
-        if q is None or not q.answers:
+        if q is None or not self._current_answers:
+            self.log.emit("A result arrived with no question loaded — resetting.")
             self.stop_all()
             return
 
-        if index < 0:
-            # the watchdog fired: pick using the real weights so a rescued
-            # spin is still a fair one
+        if index < 0 or index >= len(self._current_answers):
+            # The wheel could not give an answer (rescued, or no slices). Pick
+            # with the real weights so even a rescued spin is a fair one.
             weights = [max(0.0, w) for _lbl, w in self._current_pieces]
             index = entropy.weighted_index(weights) if any(weights) else 0
             label = (self._current_pieces[index][0]
@@ -299,35 +377,83 @@ class GameEngine(QObject):
 
     def _after_answer(self, choice: GameAnswer):
         if choice.sub_question is not None:
-            self.load_question(choice.sub_question)
+            # A sub-question is asked *inside* the current root question, so the
+            # root index must not move. It used to, which meant every
+            # sub-question silently swallowed the root question after it.
+            self.load_question(choice.sub_question, is_root=False)
             return
 
-        self.active_root_index += 1
-        if choice.skip_next_root:
-            self.log.emit(f"[GameFlow] Skipping root question "
-                          f"#{self.active_root_index} as requested by "
-                          f"'{choice.label}'")
+        if self._root_pending:
+            # The chain that began at the current root question is over.
+            self._root_pending = False
             self.active_root_index += 1
+            if choice.skip_next_root:
+                nxt = self.active_root_index
+                if nxt < len(self.cfg.root_questions):
+                    self.log.emit(
+                        f"[GameFlow] '{choice.label}' skips the next root "
+                        f"question ('{self.cfg.root_questions[nxt].text}').")
+                    self.active_root_index += 1
+                else:
+                    # Nothing left to skip. Saying so beats silently stepping
+                    # the index past the end of the list, which is how a skip on
+                    # the last question ended the show early with no reason
+                    # given.
+                    self.log.emit(f"[GameFlow] '{choice.label}' asks to skip "
+                                  f"the next root question, but this was the "
+                                  f"last one \u2014 nothing to skip.")
 
-        if self.current_video is not None and self.current_video.path:
+        self._advance_flow()
+
+    def _advance_flow(self):
+        """Whatever comes next: the video, the next question, or a clean stop."""
+        if self.current_video is not None:
+            # Straight into the countdown whatever the state of the file. The
+            # recovery ladder lives in _countdown_sequence / _prepare_failed and
+            # already knows how to fall back to another clip and, failing that,
+            # to run the cue on a wall clock so the relays still fire on
+            # schedule. Short-circuiting to "NO FILE ON THIS VIDEO" here meant a
+            # playlist with no files at all just stopped the show, which for a
+            # hardware rig is the worst possible answer.
             self._countdown_sequence()
-        elif self.current_video is not None:
-            # a video was chosen but no file is attached to that entry
-            self.question_text.emit("NO FILE ON THIS VIDEO")
-            self.log.emit(
-                f"'{self.current_video.wheel_label}' has no clip assigned — "
-                f"set its file in the Editor page.")
+            return
+        if self.active_root_index < len(self.cfg.root_questions):
+            self.load_question(self.cfg.root_questions[self.active_root_index],
+                               is_root=True)
+            return
+        # Dead end: never leave the machine parked in Processing, or the START
+        # button needs two presses and the screen keeps stale text.
+        self.question_text.emit("END OF FLOW \u2014 NO VIDEO CHOSEN")
+        self.log.emit(
+            "The flow ended without picking a video. Give one question an "
+            "answer whose effect is 'Play Video From Playlist'.")
+        self._later(2.5, self.stop_all)
+
+    def _skip_to_next_root(self):
+        """Step past a question that cannot be asked, without stalling.
+
+        The consecutive-skip counter is a deliberate backstop. Every individual
+        path here is meant to advance the index, but a flow where nothing can be
+        asked must end in a message rather than in a loop that pins a CPU core
+        and needs the app killed.
+        """
+        self._set_state(S_PROCESSING)
+        if self._root_pending:
+            self._root_pending = False
+            self.active_root_index += 1
+        self._skips += 1
+        if self._skips > len(self.cfg.root_questions) + 2:
+            self.log.emit("Every question was skipped — nothing in this flow "
+                          "can be asked. Check the Game Flow page.")
+            self.question_text.emit("NO USABLE QUESTIONS")
             self._later(2.5, self.stop_all)
-        elif self.active_root_index < len(self.cfg.root_questions):
-            self.load_question(self.cfg.root_questions[self.active_root_index])
+            return
+        if self.active_root_index < len(self.cfg.root_questions):
+            self._later(0.15, lambda: self.load_question(
+                self.cfg.root_questions[self.active_root_index], is_root=True))
         else:
-            # Dead end: never leave the machine parked in Processing, or the
-            # START button needs two presses and the screen keeps stale text.
-            self.question_text.emit("END OF FLOW \u2014 NO VIDEO CHOSEN")
-            self.log.emit(
-                "The flow ended without picking a video. Give one question an "
-                "answer whose effect is 'Play Video From Playlist'.")
-            self._later(2.5, self.stop_all)
+            self.question_text.emit("NOTHING LEFT TO ASK")
+            self._later(2.0, self.stop_all)
 
     # ================================================================= COUNTDOWN + PLAYBACK
     def _countdown_sequence(self):
@@ -471,7 +597,15 @@ class GameEngine(QObject):
         to the wall clock so the triggers still fire on time.
         """
         now = time.monotonic()
-        moved = abs(pos - self._last_pos) > 0.02
+        # A seek or a rate change legitimately makes the clock jump or crawl, so
+        # give the player a moment before deciding it has died. Slow playback is
+        # not a stall either: at 0.25x the position moves a quarter as far per
+        # tick, and the old fixed 0.02 s threshold called that frozen.
+        if now < self._seek_guard:
+            self._last_pos = pos
+            self._stall_since = 0.0
+            return True
+        moved = abs(pos - self._last_pos) > 0.02 * max(0.1, self._playback_rate)
         self._last_pos = pos
         if moved:
             self._stall_since = 0.0
@@ -573,8 +707,9 @@ class GameEngine(QObject):
         if self._virtual:
             if self._virtual_paused_at > 0.0:
                 return                             # paused -> clock frozen
-            # no decoder involved: the cue runs on a wall clock
-            elapsed = time.monotonic() - self._virtual_started
+            # No decoder involved: the cue runs on a wall clock, scaled by the
+            # playback rate so 2x really is twice as fast here too.
+            elapsed = (time.monotonic() - self._virtual_started) * self._playback_rate
             pos = v.start_time + elapsed
             dur = v.start_time + self._virtual_length
         else:
@@ -586,7 +721,13 @@ class GameEngine(QObject):
             if not self._check_stall(pos):
                 return
 
-        for trig in v.triggers:                    # CheckTriggers
+        # IN TIMESTAMP ORDER. The list is stored in whatever order the user
+        # typed it, and iterating it raw meant that any tick covering more than
+        # one trigger -- which is every tick at 2x or 4x playback, and every
+        # seek -- fired them in list order. A clip with "relay ON at 2 s, OFF at
+        # 8 s" typed the other way round therefore left the relay ON after
+        # jumping past both. On real hardware that is a motor that does not stop.
+        for trig in v.sorted_triggers():
             if not trig.has_fired and pos >= trig.timestamp:
                 trig.has_fired = True
                 self.execute_trigger(trig)
@@ -615,10 +756,18 @@ class GameEngine(QObject):
     def finish_video(self):
         if self.state != S_PLAYING:                # double-decrement guard
             return
+        # Leave PLAYING immediately. finish_video can be reached from the tick,
+        # from EndOfMedia, from SKIP and from a scrub to the end, and two of
+        # those arriving in the same instant used to decrement the repeat
+        # counter twice.
+        self._set_state(S_TRANSITION)
         self.timecode_updated.emit(0.0, 0.0)
         self.playing_changed.emit(False)
         self._play_timer.stop()
         self.player.stop()
+        self._virtual = False
+        self._virtual_paused_at = 0.0
+        self.set_speed(1.0)
         self._force_relays_off()
 
         self.loops_remaining -= 1
@@ -652,35 +801,62 @@ class GameEngine(QObject):
             self._after_break()
 
     def _after_break(self):
-        if self.loops_remaining > 0:
-            self.active_root_index = 0             # loop restarts the flow
-            if self.saved_loop_question is not None:
-                self.load_question(self.saved_loop_question)
-            else:
-                self.load_question(self.cfg.root_questions[0])
-        else:
+        if self.loops_remaining <= 0:
             self.stop_all()
+            return
+        if not self.cfg.root_questions:
+            self.stop_all()
+            return
+        # Clear the pick from the previous round. Leaving it set meant that if
+        # the next spin failed to choose a video for any reason, the old one
+        # quietly played again and the repeat counter still went down.
+        self.current_video = None
+        self.active_root_index = 0
+        question = self.saved_loop_question
+        if question is not None and self._usable_answers(question):
+            # Re-ask the question that chose the video, and remember that it is
+            # not necessarily root #0 so the flow continues from the right place.
+            try:
+                self.active_root_index = self.cfg.root_questions.index(question)
+            except ValueError:
+                self.active_root_index = 0
+            self.load_question(question, is_root=True)
+        else:
+            self.load_question(self.cfg.root_questions[0], is_root=True)
 
     # ================================================================= misc controls
     def _arm_spin_watchdog(self):
         """The show must never sit forever on SPINNING.
 
-        If the wheel has not reported a winner well after the longest possible
-        spin, pick one here and carry on.
+        This has to be sized against what the wheel can ACTUALLY do. The old
+        version used max(max_spin_time, draw_max_time) + 8 — seventeen seconds
+        with the stock settings — while a physics spin could legitimately run
+        to 18.8 s. About one spin in a hundred was therefore cut off by its own
+        watchdog, and because the wheel was still turning it refused the next
+        spin request, so the show waited on a result that could never arrive.
+        That is the failure that ended with the app being restarted.
+
+        Both the wheel and this watchdog now derive from the same published
+        ceiling, so they cannot disagree.
         """
         ws = self.cfg.wheel
-        longest = max(ws.max_spin_time, getattr(ws, "draw_max_time", 9.0))
+        longest = max(float(getattr(ws, "spin_time_limit", 14.0)),
+                      float(getattr(ws, "draw_max_time", 9.0)))
         ep = self._epoch
+        serial = self._spin_serial
 
         def _rescue():
-            if ep != self._epoch or self.state != S_SPINNING:
+            if (ep != self._epoch or self.state != S_SPINNING
+                    or serial != self._spin_serial):
                 return
-            self.log.emit("The wheel never reported a result — choosing one "
-                          "so the show continues.")
+            self.log.emit("The wheel never reported a result \u2014 choosing "
+                          "one so the show continues.")
             self._spin_rescued = True
             self.on_wheel_result(-1)
 
-        self._later(longest + 8.0, _rescue)
+        # The wheel's own deadline is limit + 2 s; this sits comfortably after
+        # it, so in practice the wheel always answers first and this never runs.
+        self._later(longest + 6.0, _rescue)
 
     def _force_relays_off(self):
         for rid in self.relays:
@@ -717,6 +893,40 @@ class GameEngine(QObject):
         return (self.state == S_PLAYING and self.player.playbackState()
                 == QMediaPlayer.PlaybackState.PlayingState)
 
+    def position(self) -> float:
+        """Where the cue is, in clip seconds — decoder or wall clock.
+
+        The transport used to read self.player.position() directly, which sits
+        frozen at zero during a picture-less cue, so restart and seek did
+        nothing there (or worse, re-fired every trigger at once).
+        """
+        if self._virtual:
+            v = self.current_video
+            base = v.start_time if v is not None else 0.0
+            if self._virtual_paused_at > 0.0:
+                return base + (self._virtual_paused_at - self._virtual_started)
+            return base + (time.monotonic() - self._virtual_started) * self._playback_rate
+        return self.player.position() / 1000.0
+
+    def duration(self) -> float:
+        """Clip length in seconds, from whichever clock is running."""
+        if self._virtual:
+            v = self.current_video
+            return (v.start_time if v is not None else 0.0) + self._virtual_length
+        return self.player.duration() / 1000.0
+
+    def trim_window(self) -> Tuple[float, float]:
+        """(in, out) for the current clip, with a real number for the out point
+        even when the container has not reported a duration yet."""
+        v = self.current_video
+        if v is None:
+            return 0.0, 0.0
+        start = max(0.0, v.start_time)
+        if v.end_time > 0:
+            return start, max(start, v.end_time)
+        dur = self.duration()
+        return start, (max(start, dur) if dur > 0 else float("inf"))
+
     def restart_video(self):
         """Jump back to the trim IN point and re-arm every trigger — a clean
         restart of the current clip without touching loops or the game flow."""
@@ -724,29 +934,54 @@ class GameEngine(QObject):
             self.log.emit("Restart ignored: no video is playing.")
             return
         v = self.current_video
-        trim_start = v.start_time
-        trim_end = v.end_time if v.end_time > 0 else float("inf")
+        trim_start, trim_end = self.trim_window()
         for t in v.triggers:
             t.has_fired = not (trim_start <= t.timestamp < trim_end)
         self._force_relays_off()
-        self.player.setPosition(int(trim_start * 1000))
-        self.player.play()
+        if self._virtual:
+            self._virtual_started = time.monotonic()
+            if self._virtual_paused_at > 0.0:
+                self._virtual_paused_at = self._virtual_started
+        else:
+            self.player.setPosition(int(trim_start * 1000))
+            self.player.play()
+        self._arm_seek_guard()
         self.playing_changed.emit(True)
         self.log.emit(f"Restarted '{v.wheel_label}' from {trim_start:.2f}s.")
 
     def seek_to(self, seconds: float):
-        """Scrub during the show; relay state is recomputed for that moment."""
+        """Scrub during the show; relay state is recomputed for that moment.
+
+        Dragging the scrubber to the very end must END the clip properly --
+        decrementing the repeat count and running the break -- not just park the
+        playhead on the last frame and wait for a tick that may never come.
+        """
         if self.state != S_PLAYING or self.current_video is None:
             return
         v = self.current_video
-        trim_start = v.start_time
-        trim_end = v.end_time if v.end_time > 0 else (
-            self.player.duration() / 1000.0 or float("inf"))
-        target = max(trim_start, min(float(seconds), max(trim_start, trim_end - 0.05)))
-        self.player.setPosition(int(target * 1000))
+        trim_start, trim_end = self.trim_window()
+        finite_end = trim_end if trim_end != float("inf") else None
+
+        if finite_end is not None and float(seconds) >= finite_end - 0.05:
+            self.log.emit("Scrubbed to the end — finishing this clip.")
+            self.finish_video()
+            return
+
+        target = max(trim_start, float(seconds))
+        if finite_end is not None:
+            target = min(target, finite_end - 0.05)
+
+        if self._virtual:
+            now = time.monotonic()
+            self._virtual_started = now - (target - trim_start) / max(0.05, self._playback_rate)
+            if self._virtual_paused_at > 0.0:
+                self._virtual_paused_at = now
+        else:
+            self.player.setPosition(int(target * 1000))
+        self._arm_seek_guard()
 
         rebuilt = {rid: False for rid in self.relays}
-        for t in v.triggers:
+        for t in v.sorted_triggers():
             fired = t.timestamp <= target
             t.has_fired = fired or not (trim_start <= t.timestamp < trim_end)
             if fired and t.relay_id in rebuilt:
@@ -758,7 +993,14 @@ class GameEngine(QObject):
 
     def seek_by(self, delta_seconds: float):
         if self.state == S_PLAYING:
-            self.seek_to(self.player.position() / 1000.0 + delta_seconds)
+            self.seek_to(self.position() + delta_seconds)
+
+    def _arm_seek_guard(self, seconds: float = 1.2):
+        """Suppress the stall detector for a moment after a deliberate jump."""
+        self._seek_guard = time.monotonic() + seconds
+        self._last_pos = -1.0
+        self._stall_since = 0.0
+        self._stall_fixes = 0
 
     def toggle_pause(self):
         """AdvancedVideoControls.TogglePlayPause."""
@@ -786,11 +1028,49 @@ class GameEngine(QObject):
             self.playing_changed.emit(True)
 
     def skip_to_end(self):
-        """AdvancedVideoControls.SkipToEnd — respects loops/breaks."""
+        """Finish this clip now, respecting loops and breaks.
+
+        Every trigger inside the trim window is fired first, in order, so the
+        hardware ends up in the state the clip would have left it in. Skipping
+        used to jump straight to the end with the relays wherever they happened
+        to be, which could strand a motor ON.
+        """
         if self.state != S_PLAYING:
-            self.log.emit("Cannot skip: not in Playing state.")
+            self.log.emit("Cannot skip: no clip is playing.")
             return
+        v = self.current_video
+        if v is not None:
+            trim_start, trim_end = self.trim_window()
+            for t in v.sorted_triggers():
+                if not t.has_fired and trim_start <= t.timestamp < trim_end:
+                    t.has_fired = True
+                    self.execute_trigger(t)
         self.finish_video()
 
     def set_speed(self, speed: float):
-        self.player.setPlaybackRate(max(0.1, min(8.0, float(speed))))
+        """Change playback rate, and keep everything that depends on it honest.
+
+        The rate is remembered because two other things need it: the picture-less
+        cue runs on a wall clock and has to advance at the same rate, and the
+        stall detector compares distance travelled per tick, which scales with
+        it. Without that, selecting 0.25x looked exactly like a frozen decoder
+        and the recovery ladder started "fixing" a perfectly healthy clip.
+        """
+        rate = max(0.1, min(8.0, float(speed)))
+        if self._virtual and self.state == S_PLAYING:
+            # Re-anchor the wall clock so the position does not jump.
+            now = time.monotonic()
+            here = self.position()
+            v = self.current_video
+            base = v.start_time if v is not None else 0.0
+            self._virtual_started = now - (here - base) / max(0.05, rate)
+            if self._virtual_paused_at > 0.0:
+                self._virtual_paused_at = now
+        self._playback_rate = rate
+        self.player.setPlaybackRate(rate)
+        self._arm_seek_guard(0.8)
+        self.speed_changed.emit(rate)
+
+    @property
+    def playback_rate(self) -> float:
+        return self._playback_rate

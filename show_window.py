@@ -26,14 +26,14 @@ from PyQt6.QtCore import (QPropertyAnimation, QRectF, QSizeF, Qt, QTimer,
                           pyqtSignal)
 from PyQt6.QtGui import QBrush, QColor, QFont, QLinearGradient, QPainter
 from PyQt6.QtMultimediaWidgets import QGraphicsVideoItem
-from PyQt6.QtWidgets import (QGraphicsProxyWidget, QGraphicsScene,
+from PyQt6.QtWidgets import (QComboBox, QGraphicsProxyWidget, QGraphicsScene,
                              QGraphicsView, QGraphicsWidget, QHBoxLayout,
                              QLabel, QPushButton, QSizePolicy, QSlider, QStyle,
                              QWidget)
 
 import esp_link
 from config import AppConfig, format_time
-from game_engine import GameEngine
+from game_engine import (GameEngine, S_IDLE, S_PLAYING, S_TRANSITION)
 from wheel_widget import WheelWidget
 
 _BTN_STYLE = """
@@ -185,6 +185,10 @@ class TransportBar(QWidget):
                 b.setIcon(st.standardIcon(pixmap))
             b.setToolTip(tip)
             b.setCursor(Qt.CursorShape.PointingHandCursor)
+            # Nothing in this bar may take keyboard focus. It used to: click
+            # Pause once and the arrow keys stopped seeking, because the button
+            # (or worse, the seek slider) swallowed them.
+            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             b.clicked.connect(slot)
             row.addWidget(b)
             return b
@@ -205,12 +209,27 @@ class TransportBar(QWidget):
         self.position = QSlider(Qt.Orientation.Horizontal)
         self.position.setRange(0, 1000)
         self.position.setToolTip("Scrub the running clip")
+        self.position.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.position.sliderPressed.connect(self._seek_start)
         self.position.sliderReleased.connect(self._seek_end)
+        # Live preview while dragging, so the clock tracks the handle instead of
+        # only catching up once the mouse is released.
+        self.position.sliderMoved.connect(self._seek_preview)
         row.addWidget(self.position, 1)
 
         self.clock = QLabel("00:00 / 00:00")
         row.addWidget(self.clock)
+
+        self.speed = QComboBox()
+        self.speed.setToolTip("Playback speed  ( [ and ] )")
+        self.speed.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        for label, value in (("0.25x", 0.25), ("0.5x", 0.5), ("1x", 1.0),
+                             ("1.5x", 1.5), ("2x", 2.0), ("4x", 4.0)):
+            self.speed.addItem(label, value)
+        self.speed.setCurrentIndex(2)
+        self.speed.activated.connect(
+            lambda i: engine.set_speed(float(self.speed.itemData(i))))
+        row.addWidget(self.speed)
 
         self.btn_mute = button(QStyle.StandardPixmap.SP_MediaVolume,
                                "Mute / unmute  (M)", engine.toggle_mute)
@@ -225,11 +244,17 @@ class TransportBar(QWidget):
         self._total = 0.0
         engine.volume_changed.connect(self._on_volume)
         engine.playing_changed.connect(self._on_playing)
+        engine.speed_changed.connect(self._on_speed)
         self._on_volume(engine.volume, engine.is_muted)
 
     # ---- seek -----------------------------------------------------------
     def _seek_start(self):
         self._seeking = True
+
+    def _seek_preview(self, value: int):
+        if self._total > 0:
+            self.clock.setText(f"{format_time(self._total * value / 1000.0)} / "
+                               f"{format_time(self._total)}")
 
     def _seek_end(self):
         self._seeking = False
@@ -237,6 +262,13 @@ class TransportBar(QWidget):
             v = self.engine.current_video
             base = v.start_time if v else 0.0
             self.engine.seek_to(base + self._total * self.position.value() / 1000.0)
+
+    def _on_speed(self, rate: float):
+        idx = self.speed.findData(rate)
+        if idx >= 0 and idx != self.speed.currentIndex():
+            self.speed.blockSignals(True)
+            self.speed.setCurrentIndex(idx)
+            self.speed.blockSignals(False)
 
     def set_time(self, elapsed: float, total: float):
         self._total = total
@@ -389,6 +421,7 @@ class ShowWindow(QGraphicsView):
             "<b>N</b>  skip video &nbsp;&nbsp; <b>S</b>  stop everything<br>"
             "<b>M</b>  mute &nbsp;&nbsp; <b>&uarr; / &darr;</b>  volume<br>"
             "<b>&larr; / &rarr;</b>  seek 5 s &nbsp;&nbsp; <b>F</b>  video fit<br>"
+            "<b>[ / ]</b>  slower / faster<br>"
             "<b>T</b>  transport bar &nbsp;&nbsp; <b>H</b>  this help<br>"
             "<b>Esc</b>  settings &nbsp;&nbsp; <b>F11</b>  fullscreen")
         self.help_label.hide()
@@ -421,9 +454,23 @@ class ShowWindow(QGraphicsView):
 
     # ------------------------------------------------------------ fades
     def set_overlay_visible(self, show: bool):
+        """Fade the question / wheel / START layer in or out.
+
+        Each fade needs its own QPropertyAnimation, and every one of them was
+        parented to this view and then simply abandoned — a show that runs all
+        day accumulated one dead animation object per transition and never gave
+        a single one back. They are now retired explicitly: the outgoing one
+        when it is replaced, and each one when it reaches its end.
+
+        (DeleteWhenStopped looks like the tidy answer and is a trap: it destroys
+        the C++ object while this Python attribute still refers to it, so the
+        very next fade raises "wrapped C/C++ object has been deleted".)
+        """
         dur_ms = max(0, int(self.cfg.ui.fade_duration * 1000))
-        if self._fade_anim is not None:
-            self._fade_anim.stop()
+        old, self._fade_anim = self._fade_anim, None
+        if old is not None:
+            old.stop()                  # stop() does not emit finished
+            old.deleteLater()
         if show:
             self.overlay.setVisible(True)
         anim = QPropertyAnimation(self.overlay, b"opacity", self)
@@ -432,8 +479,16 @@ class ShowWindow(QGraphicsView):
         anim.setEndValue(1.0 if show else 0.0)
         if not show:
             anim.finished.connect(lambda: self.overlay.setVisible(False))
+        anim.finished.connect(self._fade_finished)
         anim.start()
         self._fade_anim = anim
+
+    def _fade_finished(self):
+        anim = self.sender()
+        if anim is self._fade_anim:
+            self._fade_anim = None
+        if anim is not None:
+            anim.deleteLater()
 
     # ------------------------------------------------------------ overlays
     def _on_timecode(self, elapsed: float, total: float):
@@ -448,7 +503,7 @@ class ShowWindow(QGraphicsView):
             self._reveal_chrome()
 
     def _on_engine_state(self, state: str):
-        active = state in ("Playing", "Transitioning")
+        active = state in (S_PLAYING, S_TRANSITION)
         if active == self._video_active:
             return
         self._video_active = active
@@ -491,7 +546,7 @@ class ShowWindow(QGraphicsView):
     def apply_ui_settings(self):
         """Called live when the settings window changes something."""
         self.start_button.setText(
-            self.cfg.ui.stop_button_text if self.engine.state != "Idle"
+            self.cfg.ui.stop_button_text if self.engine.state != S_IDLE
             else self.cfg.ui.start_button_text)
         self.wheel.set_settings(self.cfg.wheel)
         self._layout()
@@ -633,6 +688,10 @@ class ShowWindow(QGraphicsView):
             eng.set_volume(min(1.0, eng.volume + 0.05))
         elif key == Qt.Key.Key_Down:
             eng.set_volume(max(0.0, eng.volume - 0.05))
+        elif key == Qt.Key.Key_BracketLeft:
+            self._nudge_speed(-1)
+        elif key == Qt.Key.Key_BracketRight:
+            self._nudge_speed(+1)
         elif key == Qt.Key.Key_T:
             self.cfg.ui.transport_bar = not self.cfg.ui.transport_bar
             self._reveal_chrome()
@@ -641,6 +700,11 @@ class ShowWindow(QGraphicsView):
             self.help_label.raise_()
         else:
             super().keyPressEvent(event)
+
+    def _nudge_speed(self, delta: int):
+        combo = self.transport.speed
+        idx = max(0, min(combo.count() - 1, combo.currentIndex() + delta))
+        self.engine.set_speed(float(combo.itemData(idx)))
 
     def mousePressEvent(self, event):
         pos = event.position()

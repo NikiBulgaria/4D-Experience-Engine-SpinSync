@@ -6,8 +6,9 @@ Whether you are building custom arcade cabinets, interactive restaurant displays
 
 ![UI Showcase](https://img.shields.io/badge/UI-PyQt6-blue?style=flat-square)
 ![Hardware](https://img.shields.io/badge/Hardware-ESP32--S3-success?style=flat-square)
-![Physics](https://img.shields.io/badge/Physics-Unity_Port-blueviolet?style=flat-square)
+![Physics](https://img.shields.io/badge/Physics-Chipmunk2D_rigid_body-blueviolet?style=flat-square)
 ![Randomness](https://img.shields.io/badge/RNG-CSPRNG-orange?style=flat-square)
+![Fairness](https://img.shields.io/badge/Fairness-%CF%87%C2%B2_verified-brightgreen?style=flat-square)
 
 <img width="3640" height="664" alt="new" src="https://github.com/user-attachments/assets/652831a6-1ba2-4ac9-b341-1e530f65ba91" />
 
@@ -15,12 +16,50 @@ Whether you are building custom arcade cabinets, interactive restaurant displays
 
 ## ✨ Key Features
 
-### 🎡 Physics-Driven Prize Wheel (`wheel_widget.py`)
-A direct port of my unity `WheelController.cs` physics engine, featuring:
-* **Realistic Spin Physics:** Torque, motor acceleration phases, and coasting with per-spin randomized friction (0.4x–2.0x).
-* **Dynamic Visuals:** Auto-colored slices using a non-adjacent duplicate palette walk, a tangential text renderer, and pulse-flashing winner highlights.
-* **Two Outcome Models:** *Physics* (whatever the pointer lands on wins, exactly like Unity) or *Draw* (winner drawn first with exact odds, then the wheel animates to it).
-* **Cryptographic Randomness:** Every spin pulls from the OS entropy pool, so no sequence of past spins predicts the next one.
+### 🎡 The wheel is a real rigid body in a real physics engine
+
+`wheel_physics.py` builds an actual machine in **pymunk (Chipmunk2D)** — the same class of 2D solver Unity's 2D physics is built on — **to scale, in SI units**. Every number is a quantity you could measure on a real machine:
+
+| Part | What it is |
+|---|---|
+| **wheel** | 1.50 m across, 20 kg, so I = ½MR² = **5.6 kg·m²**, on a `PivotJoint` |
+| **pegs** | 48 steel pins, 14 mm, on a 0.70 m ring, turning with the wheel |
+| **flapper** | a 30 g leather tongue 0.22 m long, hanging on the pegs **under gravity**, on a light return spring with a travel limit |
+| **torque** | every substep the app sets one number: `τ = τ_hand − c_v·ω − c_q·ω|ω| − τ_bearing·sign(ω) + noise` |
+
+Chipmunk integrates it, resolves the collisions and the joints, and hands back an angle. **Where it lands is not computed, chosen, drawn or nudged anywhere** — it is where the machine ended up.
+
+### What a spin actually looks like
+
+Measured: **~12 seconds, 5 revolutions, ~290 peg strikes.** It decelerates the way a heavy thing with a good bearing does, and the last few seconds are the interesting part:
+
+```
+t= 1.0s   1.31 rev/s   fast, ticking rapidly
+t= 3.0s   0.84 rev/s   the ticks become countable
+t= 5.0s   0.47 rev/s
+t= 7.0s   0.17 rev/s   the last revolution takes several seconds
+t= 8.5s   0.00 rev/s   it fails to climb a peg...
+t= 9.5s  -0.05 rev/s   ...and rocks BACK against the flapper
+t=10.7s  +0.02 rev/s   forward again, smaller
+t=11.6s   stopped      settled
+```
+
+That rock-back is not scripted. It is a damped oscillation against the flapper spring, and it falls out of the solver.
+
+### Why the old wheel felt like it was shuffling
+
+It launched at up to **7.8 revolutions a second** and was over in four. At that speed a 60 Hz display advances the wheel **30° per frame** — you are not seeing rotation, you are seeing eight unrelated positions a second, which looks exactly like slices being reshuffled. This one tops out near two turns a second, about **8° per frame**, which the eye reads as a spinning wheel. Measured over full spins: **zero frames advance more than 12°**, against a previous maximum of 42°.
+
+### The result is announced *after* the wheel stops
+
+The winner used to go out the instant the solver settled, so the next question appeared while the wheel still looked like it was coming to rest — which reads as the answer having been decided in advance. The wheel now sits visibly still for a configurable beat (**Hold Before Result**, default 0.7 s) before anything is announced: it stops, the slice lights up, then the show moves on.
+
+* **Genuinely chaotic** — not "varied". Every strike amplifies any difference in the release, so the result is not predictable even in principle. Measured below.
+* **Everything is drawn per spin** from the OS cryptographic pool: direction, inertia, push torque and duration, bearing drag, air drag, dry friction, flapper stiffness, peg phase.
+* **Bounded, always.** A closing brake ramps in and a hard settle backstops it, so a spin can never outlive the configured **Spin Time Limit** — which is also what the show's watchdog is sized from.
+* **Two Outcome Models:** *Physics* (whatever the pointer lands on wins) or *Draw* (winner drawn first with exact odds, then animated to).
+* **Self-testing.** A **RUN SELF TEST** button on the Wheel page runs the real solver thousands of times off the UI thread and reports uniformity, per-slice hit rates and chaos.
+* **Graceful fallback.** If pymunk is not installed the app still runs on a built-in integrator, and the Wheel page says so rather than pretending they are equivalent.
 
 ### 🎬 Advanced Trigger Tester (`test_panel.py`)
 A robust video playback and hardware testing environment (ported from `AdvancedVideoControls.cs`):
@@ -54,7 +93,8 @@ A robust video playback and hardware testing environment (ported from `AdvancedV
 ├── show_window.py     # Fullscreen kiosk screen: video, wheel overlay, timecode, transport.
 ├── settings_window.py # Six-page control room (Editor / Game Flow / Wheel / ESP / Show / General).
 ├── game_engine.py     # Show state machine: questions, countdown, triggers, loops, breaks.
-├── wheel_widget.py    # The physics engine and rendering for the prize wheel.
+├── wheel_physics.py   # The pymunk machine + the fairness and chaos tests (no Qt).
+├── wheel_widget.py    # Wheel rendering, frame timing, and the winner call.
 ├── test_panel.py      # Video playback, trim editing, and live hardware test mode.
 ├── question_editor.py # Game flow: questions, answers, effects, sub-questions.
 ├── widgets.py         # Custom UI elements (LEDs, Timelines, Palette Editors).
@@ -72,7 +112,7 @@ The system expects an active connection to an ESP32 managing a `RelayBank`. Trig
 ## 🚀 Setup & Installation
 
 1. **Prerequisite:** Install **Python 3.10+**.
-2. **Run:** Double-click `start.bat`. It checks Python, upgrades `pip`, installs everything in `requirements.txt`, and launches the app.
+2. **Run:** Double-click `start.bat`. It checks Python, upgrades `pip`, installs **PyQt6** (required) and **pymunk** (the physics engine — strongly recommended, but the app falls back to a built-in integrator if it will not install), and launches the app.
 3. **Connect the board:** press `Esc` → **⚡ ESP** → type the IP shown on the OLED (or press **SCAN NETWORK**) → **CONNECT**.
 4. **Add your videos:** **▶ EDITOR** → point each entry at a file, set trims and triggers.
 
@@ -208,13 +248,58 @@ boot loop. **It has been removed.** If you see genuine brownouts when relays swi
 
 ---
 
-## 🎲 Randomness
+## 🎲 Randomness — and how to check it yourself
 
-`rng.py` uses `random.SystemRandom`, which reads `os.urandom()` — the OS cryptographic pool (BCryptGenRandom on Windows), continuously re-seeded from hardware entropy. Unlike the default Mersenne Twister there is no seed to recover and no sequence to extrapolate. It is the same generator `secrets` uses for passwords.
+### Upgrading from an older settings.json
 
-Two outcome models on the **◎ WHEEL** page:
-* **Physics** — organic, with the tiny geometric bias any real wheel has.
-* **Draw** — winner drawn with exact weights, then animated to. Verified over 20,000 spins: the landing always matched the draw, and a 3:1:1:1 wheel produced 50.1 / 16.6 / 16.5 / 16.8 %.
+The physics numbers changed units, not just values — a "speed" of 1600 meant nothing in particular under the old model and means four and a half turns a second under this one. Rescaling would be guesswork, so on first load the **physics block is reset to the new physical defaults** and everything you actually chose — colours, odds, outcome model, draw timings, trims, triggers, relays — is kept untouched. A `physics_version` marker means it happens exactly once.
+
+### Where the entropy comes from
+
+`rng.py` draws from `random.SystemRandom`, which reads `os.urandom()` — the OS cryptographic pool (BCryptGenRandom on Windows, `getrandom()` on Linux), continuously re-seeded from hardware entropy. There is no seed to recover and no sequence to extrapolate. It is the same generator `secrets` uses for passwords.
+
+Every physical constant of a spin comes from there. The bearing-noise process needs a number every substep — thousands per spin — so it uses `spin_stream()`: 32 bytes (256 bits) of real entropy seeding a throwaway fast generator that is discarded when the wheel stops. That is the construction a stream cipher uses. Seed cryptographically, expand quickly, never reuse.
+
+### Why the old wheel was not actually random
+
+It looked random, but only two of its four "randomised" parameters ever reached the result:
+
+> The motor accelerated at 200000/60 = 3333 °/s² and needed at most **0.6 s** to reach its target speed — but the motor phase ran for **1.5–4.0 s**. The launch kick and the motor duration were washed out before the coast began. **Every single spin entered the coast with `ω == target_speed` exactly.**
+
+What was left was a smooth closed-form curve of two numbers. Nudge one by a millionth and the wheel landed a millionth of a degree away. That is shuffled, not unguessable.
+
+### Measured on the shipping defaults
+
+Pooled over **577 spins** of the real solver, on a 50/35/15/5/60/20 wheel:
+
+| | Result |
+|---|---|
+| Landing angle, 36 sectors | χ² = 33.5, df 35, **p = 0.54** → uniform |
+| Per-slice hit rate vs configured weights | χ² = 5.40, df 5, **p = 0.37** → uniform |
+| Spin-to-spin correlation | **+0.0012** — the last result tells you nothing about the next |
+| Peg strikes per spin | ~290 |
+| Spin duration | median 11.9 s, p99 16.2 s, max 17.4 s (hard limit 35 s) |
+| Frames advancing >25° | **0** |
+| Solver failures | 0 |
+
+Press **RUN SELF TEST** on the **◎ WHEEL** page to reproduce all of it on your own machine with your own settings.
+
+### Is it chaotic, or just noisy?
+
+Both, and the self test reports each separately:
+
+* **Chaotic.** Release the identical machine — same pegs, same friction, same bearing noise — with its launch speed changed by **one part in a million million**, and the landing point moves several degrees. That is an amplification of roughly ten billion times, and it is what the ~470 peg collisions per spin are for.
+* **Noisy.** Re-run the identical machine with a fresh draw of bearing noise and the landing point moves **~60–70°**. Two completely unrelated angles average 90°, so most of the outcome is still being decided *after* the wheel is let go.
+
+An observer would need the exact launch conditions to twelve decimal places *and* the 256-bit noise seed. Neither is knowable.
+
+### Why the peg ring is re-phased every spin
+
+A flapper strong enough to hold the wheel quantises the resting angle to the gaps between pegs. On a real wheel, where the pegs are bolted in fixed positions relative to the artwork, that quantisation lands on the same slices every time and quietly distorts the odds — it is why casinos align pegs to slice boundaries. The peg phase here is re-rolled per spin, so the gaps fall in a different place relative to the slices each time and the resting angle stays uniform over the whole circle. Evenly spaced identical pegs rotated by a random offset look exactly the same, and the renderer applies the same offset, so what is on screen is what is being solved.
+
+### The two outcome models on the **◎ WHEEL** page
+* **Physics** — the rigid body is integrated to a standstill; whatever is under the pointer wins. Verified uniform above.
+* **Draw** — winner drawn with the exact weights first, then animated onto it. Use it when the odds must be exactly the configured percentages to the last decimal.
 
 ---
 

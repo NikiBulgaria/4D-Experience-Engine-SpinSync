@@ -34,8 +34,8 @@ from PyQt6.QtWidgets import (QCheckBox, QComboBox, QDoubleSpinBox, QFrame,
 from config import (AppConfig, VideoScenario, relay_color,
                     format_time)
 from esp_link import RelayBank
-from widgets import (DetachablePanel, LedBlock, TriggerTimeline, header,
-                     hline)
+from widgets import (DetachablePanel, LedBlock, TriggerTimeline, clear_layout,
+                     header, hline)
 
 _LOADED = (QMediaPlayer.MediaStatus.LoadedMedia,
            QMediaPlayer.MediaStatus.BufferedMedia)
@@ -68,6 +68,10 @@ class TestModePanel(QWidget):
         # --- media -------------------------------------------------------------
         self.player = QMediaPlayer(self)
         self.audio = QAudioOutput(self)
+        # The tester used to ignore the Show page's volume and mute entirely, so
+        # a muted kiosk still blasted audio out of the preview.
+        self.audio.setVolume(max(0.0, min(1.0, cfg.ui.volume)))
+        self.audio.setMuted(bool(cfg.ui.muted))
         self.player.setAudioOutput(self.audio)
         self.video_widget = QVideoWidget()
         self.video_widget.setMinimumHeight(300)
@@ -536,7 +540,7 @@ class TestModePanel(QWidget):
                 self._refresh_trigger_views()
                 return
 
-            for trig in s.triggers:
+            for trig in s.sorted_triggers():
                 if not trig.has_fired and pos >= trig.timestamp:
                     trig.has_fired = True
                     self._apply_trigger(trig)
@@ -654,11 +658,7 @@ class TestModePanel(QWidget):
     def rebuild_relay_leds(self):
         """Rebuild the indicator row after relays are added or removed."""
         self.timeline.set_relays(self.cfg.esp.relays)
-        while self.led_row.count():
-            item = self.led_row.takeAt(0)
-            w = item.widget()
-            if w:
-                w.deleteLater()
+        clear_layout(self.led_row)
         self.leds = {}
         for i, relay in enumerate(self.cfg.esp.relays):
             led = LedBlock(relay.name, QColor(relay_color(i)))
@@ -719,11 +719,7 @@ class TestModePanel(QWidget):
             self.trigger_table.setItem(i, 2, item)
 
         # jump chips
-        while self.jump_row.count():
-            it = self.jump_row.takeAt(0)
-            w = it.widget()
-            if w:
-                w.deleteLater()
+        clear_layout(self.jump_row)
         for t in triggers:
             btn = QPushButton(f"{format_time(t.timestamp)}\n"
                               f"{t.short(self.cfg.esp.relays)}")

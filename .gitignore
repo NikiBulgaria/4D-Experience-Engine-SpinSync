@@ -1,0 +1,7 @@
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# Written at runtime next to the app
+settings.json.tmp
+.write_probe.tmp

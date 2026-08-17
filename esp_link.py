@@ -225,13 +225,27 @@ class EspLink(QObject):
             except OSError:
                 pass
         try:
-            self._sock = self._make_socket()
+            sock = self._make_socket()
         except OSError as ex:
             self.log.emit(f"Could not reopen the socket: {ex}")
             return
-        self._rx_thread = threading.Thread(target=self._rx_loop, daemon=True)
-        self._rx_thread.start()
+        self._sock = sock
+        self._start_rx(sock)
         self.log.emit(f"Socket refreshed on :{self._bound_port}")
+
+    def _start_rx(self, sock: socket.socket):
+        """One receiver thread per socket, bound to THAT socket.
+
+        The old loop re-read self._sock every iteration, so after a refresh the
+        previous thread picked up the NEW socket and two threads pulled
+        datagrams off the same one. A refresh happens every 20 s while
+        reconnecting, so a link that stayed down for a few minutes ended up with
+        a pile of threads racing each other for packets. Handing the socket in
+        means a thread outlives exactly one socket and then exits.
+        """
+        self._rx_thread = threading.Thread(
+            target=self._rx_loop, args=(sock,), daemon=True)
+        self._rx_thread.start()
 
     def start(self):
         if self._enabled:
@@ -242,6 +256,7 @@ class EspLink(QObject):
             self.log.emit(f"Could not open UDP socket: {ex}")
             return
 
+        sock = self._sock
         self._enabled = True
         self._last_reply = 0.0
         self._last_probe = 0.0
@@ -258,8 +273,7 @@ class EspLink(QObject):
         self._set_state(STATE_TRUSTED if not self.cfg.identity_probe
                         else STATE_CONNECTING)
 
-        self._rx_thread = threading.Thread(target=self._rx_loop, daemon=True)
-        self._rx_thread.start()
+        self._start_rx(sock)
         self._tick_timer.start()
         self.apply_settings(self.cfg)
 
@@ -398,8 +412,16 @@ class EspLink(QObject):
             self._last_socket_refresh = now
             self._refresh_socket()
 
-    def flush(self, max_packets: int = 8):
-        """Send queued packets right now (shutdown path — ignores SendDelay)."""
+    def flush(self, max_packets: int = 0):
+        """Send queued packets right now (shutdown path — ignores SendDelay).
+
+        `max_packets` defaults to "all of them". It used to default to 8, which
+        was fine for the two relays this started life with and quietly dropped
+        the OFF command for relays 9 and up on exit, leaving real hardware
+        energised until the board's own 1.5 s heartbeat timeout noticed.
+        """
+        if max_packets <= 0:
+            max_packets = len(self._queue) + 1
         sent = 0
         while self._queue and sent < max_packets and self._enabled:
             cmd = self._queue.pop(0)
@@ -428,11 +450,8 @@ class EspLink(QObject):
             self.log.emit(f"Send failed: {ex}")
             return False
 
-    def _rx_loop(self):
-        while self._enabled:
-            sock = self._sock
-            if sock is None:
-                return
+    def _rx_loop(self, sock: socket.socket):
+        while self._enabled and self._sock is sock:
             try:
                 data, addr = sock.recvfrom(2048)
             except socket.timeout:
@@ -443,7 +462,8 @@ class EspLink(QObject):
                 continue
             text = data.decode("utf-8", errors="replace").strip()
             with self._inbox_lock:
-                self._inbox.append((text, addr[0]))
+                if len(self._inbox) < 4096:      # a flood must not eat all RAM
+                    self._inbox.append((text, addr[0]))
 
     def _drain_inbox(self):
         with self._inbox_lock:

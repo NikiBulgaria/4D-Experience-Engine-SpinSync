@@ -15,11 +15,11 @@ from __future__ import annotations
 import ast
 import pathlib
 import sys
-from collections import defaultdict
 
-MODULES = ["config.py", "esp_link.py", "rng.py", "wheel_widget.py",
-           "game_engine.py", "show_window.py", "widgets.py", "test_panel.py",
-           "question_editor.py", "settings_window.py", "main.py"]
+MODULES = ["config.py", "esp_link.py", "rng.py", "wheel_physics.py",
+           "wheel_widget.py", "game_engine.py", "show_window.py", "widgets.py",
+           "test_panel.py", "question_editor.py", "settings_window.py",
+           "main.py", "ui_audit.py"]
 
 
 def is_project_name(name: str) -> bool:
@@ -71,6 +71,15 @@ def collect(path: pathlib.Path, classes: dict):
                             and isinstance(call.func, ast.Name)
                             and call.func.id == "pyqtSignal"):
                         info.signals[target.id] = len(call.args)
+                    # __slots__ = ("a", "b") declares real attributes that are
+                    # never assigned in the class body, so without this every
+                    # slotted class reads as a pile of missing members.
+                    if (target.id == "__slots__"
+                            and isinstance(call, (ast.Tuple, ast.List, ast.Set))):
+                        for element in call.elts:
+                            if isinstance(element, ast.Constant) and \
+                                    isinstance(element.value, str):
+                                info.attrs.add(element.value)
             elif isinstance(item, ast.AnnAssign):
                 # dataclass field:  ip: str = "192.168.1.50"
                 if isinstance(item.target, ast.Name):
