@@ -19,7 +19,7 @@ import sys
 MODULES = ["config.py", "esp_link.py", "rng.py", "wheel_physics.py",
            "wheel_widget.py", "game_engine.py", "show_window.py", "widgets.py",
            "test_panel.py", "question_editor.py", "settings_window.py",
-           "main.py", "ui_audit.py"]
+           "main.py", "ui_audit.py", "audio_router.py", "wheel_audio.py"]
 
 
 def is_project_name(name: str) -> bool:

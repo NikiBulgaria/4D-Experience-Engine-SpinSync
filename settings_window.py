@@ -662,6 +662,46 @@ class WheelTab(QWidget):
         pegs_row.addStretch(1)
         lv.addLayout(pegs_row)
 
+        # ---------------- look & sound ----------------
+        lv.addWidget(hline())
+        lv.addWidget(header("🔊  LOOK & SOUND"))
+        snd = QHBoxLayout()
+        snd.setSpacing(8)
+        self.tick_check = QCheckBox("Peg clicks")
+        self.tick_check.setChecked(bool(getattr(ws, "tick_sound", True)))
+        self.tick_check.setToolTip(
+            "Every collision of the flapper with a peg clicks, at the moment "
+            "the physics resolved it and as loud as the impact was hard. "
+            "Plays through the same output device as the show.")
+        self.tick_check.toggled.connect(lambda v: self._set("tick_sound", bool(v)))
+        snd.addWidget(self.tick_check)
+        self.tick_vol = QSlider(Qt.Orientation.Horizontal)
+        self.tick_vol.setRange(0, 100)
+        self.tick_vol.setValue(int(round(100 * float(getattr(ws, "tick_volume", 0.7)))))
+        self.tick_vol.setToolTip("Click loudness, relative to the show volume.")
+        self.tick_vol.valueChanged.connect(
+            lambda v: self._set("tick_volume", v / 100.0))
+        snd.addWidget(self.tick_vol, 1)
+        lv.addLayout(snd)
+        look = QHBoxLayout()
+        look.setSpacing(8)
+        self.blur_check = QCheckBox("Motion blur")
+        self.blur_check.setChecked(bool(getattr(ws, "motion_blur", True)))
+        self.blur_check.setToolTip(
+            "Averages several sub-frame positions while the wheel is fast, the "
+            "way a camera or an eye does, instead of strobing.")
+        self.blur_check.toggled.connect(lambda v: self._set("motion_blur", bool(v)))
+        look.addWidget(self.blur_check)
+        self.lights_check = QCheckBox("Marquee lights")
+        self.lights_check.setChecked(bool(getattr(ws, "rim_lights", True)))
+        self.lights_check.setToolTip(
+            "Bulbs round the frame: a slow shimmer when idle, a chase that "
+            "follows the wheel's speed, and a flash in the winner's colour.")
+        self.lights_check.toggled.connect(lambda v: self._set("rim_lights", bool(v)))
+        look.addWidget(self.lights_check)
+        look.addStretch(1)
+        lv.addLayout(look)
+
         self.range_label = QLabel()
         self.range_label.setStyleSheet("color:#35c5d0; font-size:11px;")
         self.range_label.setWordWrap(True)
@@ -943,7 +983,7 @@ class RelayManager(QWidget):
         head.setSpacing(8)
         for text, width in (("", 34), ("NAME", 150), ("GPIO", 62),
                             ("ON TEXT", 84), ("OFF TEXT", 84), ("HOLD", 82),
-                            ("TEST", 190), ("", 96)):
+                            ("LEAD", 84), ("TEST", 190), ("", 96)):
             lbl = QLabel(text)
             lbl.setStyleSheet("color:#7f8694; font-size:10px; font-weight:700;")
             if width:
@@ -1117,6 +1157,22 @@ class RelayManager(QWidget):
         hold.valueChanged.connect(
             lambda v, r=relay: self._set(r, "test_duration", v))
         h.addWidget(hold)
+
+        lead = QSpinBox()
+        lead.setRange(0, 5000)
+        lead.setSingleStep(10)
+        lead.setMinimumWidth(84)
+        lead.setSuffix(" ms")
+        lead.setValue(int(round(float(getattr(relay, "lead_ms", 0.0)))))
+        lead.setToolTip(
+            "Actuator lead time. Every trigger for this relay is sent this much "
+            "EARLIER than its timestamp, so the effect lands on the frame "
+            "instead of after it.\n"
+            "Measure it once: a fog machine, a solenoid valve or a motor "
+            "spinning up typically needs 50 to 500 ms.")
+        lead.valueChanged.connect(
+            lambda v, r=relay: self._set(r, "lead_ms", float(v)))
+        h.addWidget(lead)
 
         test = QWidget()
         tl = QHBoxLayout(test)
@@ -1506,7 +1562,9 @@ class EspTab(QWidget):
         rates = QHBoxLayout()
         rates.setSpacing(10)
         rates.addWidget(QLabel("Heartbeat"))
-        hb = QDoubleSpinBox(); hb.setRange(0.1, 5.0); hb.setSingleStep(0.05)
+        # Capped at 1.2 s: the firmware's watchdog trips at 1.5 s, and a
+        # slower heartbeat made every relay chatter off and back on.
+        hb = QDoubleSpinBox(); hb.setRange(0.1, 1.2); hb.setSingleStep(0.05)
         hb.setSuffix(" s"); hb.setValue(e.heartbeat_rate)
         hb.valueChanged.connect(self._hb_edited)
         rates.addWidget(hb)
@@ -1862,10 +1920,12 @@ class ShowTab(QWidget):
     changed = pyqtSignal()
     ui_changed = pyqtSignal()
 
-    def __init__(self, cfg: AppConfig, engine: GameEngine, parent=None):
+    def __init__(self, cfg: AppConfig, engine: GameEngine, parent=None,
+                 router=None):
         super().__init__(parent)
         self.cfg = cfg
         self.engine = engine
+        self.router = router
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(10, 10, 10, 10)
@@ -1938,7 +1998,46 @@ class ShowTab(QWidget):
         self.speed_spin.valueChanged.connect(engine.set_speed)
         audio.addWidget(self.speed_spin)
         lg.addLayout(audio)
+
+        self.pause_release = QCheckBox(
+            "Pausing releases every relay (they come back on resume)")
+        self.pause_release.setChecked(bool(getattr(u, "pause_releases_relays",
+                                                   True)))
+        self.pause_release.setToolTip(
+            "A paused clip freezes the picture. With this on, fans, motors and "
+            "lights also stop while it is paused, and return to exactly what "
+            "the cue says the moment you resume.")
+        self.pause_release.toggled.connect(
+            lambda v: self._ui_set("pause_releases_relays", v))
+        lg.addWidget(self.pause_release)
         root.addWidget(live)
+
+        # ---------------- output device ----------------
+        dev_box = QGroupBox("SOUND OUTPUT  \u00b7  follows your headphones")
+        dg = _form(9, 190)
+        dg.addWidget(QLabel("Output device"), 0, 0)
+        self.device_combo = QComboBox()
+        self.device_combo.setToolTip(
+            "Automatic plays through whatever Windows is using right now: plug "
+            "in headphones or connect a Bluetooth headset and the show moves to "
+            "it immediately, mid-video, and moves back when it disconnects.\n"
+            "Pick a device to pin the show to it instead; if that device is "
+            "unplugged the show falls back to the Windows default and returns "
+            "to the pinned device as soon as it is back.")
+        self.device_combo.activated.connect(self._device_picked)
+        dg.addWidget(self.device_combo, 0, 1)
+        self.device_now = QLabel()
+        self.device_now.setStyleSheet("color:#9aa1ad;")
+        self.device_now.setWordWrap(True)
+        dg.addWidget(self.device_now, 1, 0, 1, 2)
+        dev_box.setLayout(dg)
+        root.addWidget(dev_box)
+        if router is None:
+            dev_box.setEnabled(False)
+        else:
+            router.devices_changed.connect(self._fill_devices)
+            router.device_changed.connect(lambda _n: self._fill_devices())
+        self._fill_devices()
 
         # ---------------- timecode ----------------
         tc = QGroupBox("ON-SCREEN TIMECODE")
@@ -2041,8 +2140,65 @@ class ShowTab(QWidget):
 
         engine.state_changed.connect(self._on_state)
         engine.volume_changed.connect(self._on_volume)
+        # The speed box used to keep showing 2.00x after the engine had reset
+        # the rate to 1x at the end of a clip.
+        engine.speed_changed.connect(self._on_speed)
         self._on_volume(u.volume, u.muted)
+        self._on_speed(engine.playback_rate)
         self._on_state(engine.state)
+
+    # ---- output device
+    def _fill_devices(self):
+        router = self.router
+        combo = self.device_combo
+        combo.blockSignals(True)
+        combo.clear()
+        if router is None:
+            combo.addItem("Automatic \u2014 follow the Windows default", "")
+            self.device_now.setText("")
+            combo.blockSignals(False)
+            return
+        outputs = router.outputs()
+        default_name = next((n for _k, n, d in outputs if d), "")
+        auto = "Automatic \u2014 follow the Windows default"
+        if default_name:
+            auto += f"  (now: {default_name})"
+        combo.addItem(auto, "")
+        for key, name, is_default in outputs:
+            combo.addItem(name + ("   \u2605 Windows default" if is_default
+                                  else ""), key)
+        pinned = getattr(self.cfg.ui, "audio_device", "")
+        if pinned and combo.findData(pinned) < 0:
+            label = getattr(self.cfg.ui, "audio_device_name", "") or "chosen device"
+            combo.addItem(f"{label}   (not connected)", pinned)
+        combo.setCurrentIndex(max(0, combo.findData(pinned)))
+        combo.blockSignals(False)
+        how = ("following Windows" if router.follows_system else
+               ("pinned" if router.preferred_available()
+                else "pinned device missing \u2014 using the Windows default"))
+        self.device_now.setText(
+            f"\U0001F50A  Playing through: <b>{router.current_description()}</b>"
+            f"  \u00b7  {how}")
+
+    def _device_picked(self, index: int):
+        if self.router is None:
+            return
+        key = self.device_combo.itemData(index) or ""
+        name = ""
+        if key:
+            name = next((n for k, n, _d in self.router.outputs() if k == key),
+                        getattr(self.cfg.ui, "audio_device_name", ""))
+        if key == getattr(self.cfg.ui, "audio_device", ""):
+            return
+        self.router.set_preferred(key, name)
+        self.changed.emit()
+        self._fill_devices()
+
+    def _on_speed(self, rate: float):
+        if abs(self.speed_spin.value() - rate) > 1e-6:
+            self.speed_spin.blockSignals(True)
+            self.speed_spin.setValue(rate)
+            self.speed_spin.blockSignals(False)
 
     def _ui_set(self, attr: str, value):
         setattr(self.cfg.ui, attr, value)
@@ -2169,10 +2325,11 @@ class SettingsWindow(QMainWindow):
     ui_changed = pyqtSignal()
 
     def __init__(self, cfg: AppConfig, engine: GameEngine, link: EspLink,
-                 bank: RelayBank, parent=None):
+                 bank: RelayBank, parent=None, router=None):
         super().__init__(parent)
         self.cfg = cfg
         self.engine = engine
+        self.router = router            # AudioRouter; survives page rebuilds
         self.link = link
         self._dirty = False
         self._config_path = AppConfig.default_path()
@@ -2308,12 +2465,15 @@ class SettingsWindow(QMainWindow):
     # ------------------------------------------------------------ pages
     def _build_pages(self):
         cfg, link, bank, engine = self.cfg, self.link, self.bank, self.engine
-        self.test_panel = TestModePanel(cfg, bank, engine.relay_states)
+        self.test_panel = TestModePanel(cfg, bank, engine.relay_states,
+                                        router=self.router)
+        # the preview follows the show's volume and mute live
+        engine.volume_changed.connect(self.test_panel.sync_audio)
         self.editor_page = PlaylistTab(cfg, self.test_panel)
         self.flow_page = GameFlowEditor(cfg.root_questions, lambda: cfg.playlist)
         self.wheel_page = WheelTab(cfg, self._wheel_sample)
         self.esp_page = EspTab(cfg, link, bank)
-        self.show_page = ShowTab(cfg, engine)
+        self.show_page = ShowTab(cfg, engine, router=self.router)
         self.general_page = GeneralTab(cfg)
         self._pages = [self.editor_page, _scroll(self.flow_page),
                        self.wheel_page, self.esp_page, self.show_page,
@@ -2485,6 +2645,9 @@ class SettingsWindow(QMainWindow):
         """Recreate every page so the widgets show the restored values."""
         index = self.stack.currentIndex()
         self._quiesce()
+        panel = getattr(self, "test_panel", None)
+        if panel is not None:
+            panel.release_audio()
         for i in reversed(range(self.stack.count())):
             w = self.stack.widget(i)
             self.stack.removeWidget(w)
@@ -2540,6 +2703,14 @@ class SettingsWindow(QMainWindow):
         if not path:
             return
         loaded = AppConfig.load(path)
+        if loaded.load_error:
+            # AppConfig.load() hands back defaults for a file it cannot read.
+            # Applying those would wipe the configuration that is running.
+            QMessageBox.warning(
+                self, "Could not load",
+                f"{path}\n\ncould not be read:\n{loaded.load_error}\n\n"
+                f"Nothing was changed.")
+            return
         self.cfg.playlist[:] = loaded.playlist
         self.cfg.root_questions[:] = loaded.root_questions
         self.cfg.wheel.__dict__.update(loaded.wheel.__dict__)

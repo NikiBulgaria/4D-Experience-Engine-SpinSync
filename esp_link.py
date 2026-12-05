@@ -37,7 +37,7 @@ import threading
 import time
 from typing import Callable, List, Optional, Tuple
 
-from PyQt6.QtCore import QObject, QTimer, pyqtSignal
+from PyQt6.QtCore import QObject, Qt, QTimer, pyqtSignal
 
 from config import (EspSettings, PRIORITY_CRITICAL, PRIORITY_HIGH,
                     PRIORITY_LOW)
@@ -656,7 +656,10 @@ class RelayBank(QObject):
 
         self.states: dict = {}
         self._sent: dict = {}
-        self._holds: dict = {}          # relay_id -> [remaining, total]
+        # relay_id -> [deadline (monotonic s), total s]. Deadlines, not
+        # countdowns: Windows stretches the timers of a background window, and
+        # a "3 s" hold counted down in clamped ticks could last much longer.
+        self._holds: dict = {}
 
         # UDP has no delivery guarantee, and this board drops packets while its
         # OLED blocks the loop. Sending a state change once and assuming it
@@ -674,12 +677,14 @@ class RelayBank(QObject):
 
         self.sequence_running = False
         self._seq_pos = 0.0
+        self._seq_start = 0.0
         self._seq_fired: set = set()
 
         self._last_tick = time.monotonic()
         self.sync_relay_list()
 
         self._timer = QTimer(self)
+        self._timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._timer.setInterval(40)
         self._timer.timeout.connect(self._update)
         self._timer.start()
@@ -706,14 +711,20 @@ class RelayBank(QObject):
         return relay_id in self._holds
 
     # ------------------------------------------------- DualRelayController.Update
+    def poke(self):
+        """Re-read the source and push changes NOW instead of on the next
+        40 ms poll. The engine calls this the instant a trigger fires, so a
+        cue reaches the board within a few milliseconds of its timestamp
+        rather than up to a poll interval (plus timer jitter) later."""
+        self._update()
+
     def _update(self):
         now = time.monotonic()
-        dt = min(0.25, now - self._last_tick)
         self._last_tick = now
 
         for rid in list(self._holds.keys()):
-            remaining, total = self._holds[rid]
-            remaining -= dt
+            deadline, total = self._holds[rid]
+            remaining = deadline - now
             if remaining <= 0:
                 self._holds.pop(rid, None)
                 self.override_progress.emit(rid, 0.0, total)
@@ -722,11 +733,10 @@ class RelayBank(QObject):
                     self.link.log.emit(f"[RelayBank] {self._name(rid)} hold "
                                        f"finished — switching off.")
             else:
-                self._holds[rid] = [remaining, total]
                 self.override_progress.emit(rid, remaining, total)
 
         if self.sequence_running:
-            self._advance_sequence(dt)
+            self._advance_sequence(now)
 
         self._confirm_and_refresh(now)
 
@@ -812,7 +822,8 @@ class RelayBank(QObject):
             hold = self._duration(relay_id)
         self.states[relay_id] = bool(state)
         if hold > 0:
-            self._holds[relay_id] = [float(hold), float(hold)]
+            self._holds[relay_id] = [time.monotonic() + float(hold),
+                                     float(hold)]
             self.override_progress.emit(relay_id, float(hold), float(hold))
         self._push()
 
@@ -856,6 +867,7 @@ class RelayBank(QObject):
             self.states[rid] = False
         self._push()
         self._seq_pos = 0.0
+        self._seq_start = time.monotonic()
         self._seq_fired.clear()
         self.sequence_running = True
         self.link.log.emit("[RelayBank] Test sequence started.")
@@ -873,10 +885,15 @@ class RelayBank(QObject):
         self.sequence_progress.emit(0.0, self.cfg.test_sequence_length)
         self.sequence_finished.emit()
 
-    def _advance_sequence(self, dt: float):
+    def _advance_sequence(self, now: float):
         length = max(1.0, float(self.cfg.test_sequence_length))
-        self._seq_pos += dt
-        for i, step in enumerate(self.cfg.test_sequence):
+        # Position from the start time, not by summing ticks: the old dt was
+        # clamped to 0.25 s, so whenever the window was throttled the bench
+        # sequence ran slow and drifted from its own timeline.
+        self._seq_pos = max(0.0, now - self._seq_start)
+        steps = sorted(enumerate(self.cfg.test_sequence),
+                       key=lambda pair: pair[1].timestamp)
+        for i, step in steps:          # in time order, like the show
             if i in self._seq_fired or step.timestamp > self._seq_pos:
                 continue
             self._seq_fired.add(i)

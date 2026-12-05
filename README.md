@@ -16,6 +16,29 @@ Whether you are building custom arcade cabinets, interactive restaurant displays
 
 ## ✨ Key Features
 
+### 🎧 Sound follows your headphones — no restart
+
+Plug headphones in, connect a Bluetooth headset, or switch the default device in
+Windows, and the show moves to it **immediately, mid-video**. Unplug them and it
+moves back. Every sound in the app follows: the show's video, the Trigger
+Tester preview and the wheel's peg clicks.
+
+`audio_router.py` owns the decision. It listens for Windows device
+notifications (add, remove, default changed), looks again a moment later
+because a Bluetooth headset appears before Windows promotes it to default, and
+polls every 1.5 s as a backstop so a missed notification can never leave the
+show on the wrong device for long. Switching is live — playback does not stop
+or restart. A device that vanishes and comes back with the same id (a USB DAC
+being re-enumerated, a driver reset) is re-opened rather than left holding a
+dead stream.
+
+* **Automatic** (the default) — whatever Windows is using right now.
+* **Pinned** — pick a device under **🎛 SHOW → SOUND OUTPUT**. If it is
+  unplugged the show falls back to the Windows default and returns to the
+  pinned device the moment it is back.
+* A toast on the show screen says where the sound went (`🔊 Sound →
+  Headphones`), and **`D`** shows which device is in use at any time.
+
 ### 🎡 The wheel is a real rigid body in a real physics engine
 
 `wheel_physics.py` builds an actual machine in **pymunk (Chipmunk2D)** — the same class of 2D solver Unity's 2D physics is built on — **to scale, in SI units**. Every number is a quantity you could measure on a real machine:
@@ -45,6 +68,35 @@ t=11.6s   stopped      settled
 ```
 
 That rock-back is not scripted. It is a damped oscillation against the flapper spring, and it falls out of the solver.
+
+### What a spin sounds like
+
+Every collision of the flapper with a peg **clicks — at the moment the solver
+resolved it, as loud as the impact was hard** (the relative normal velocity at
+the contact, from ~8 m/s at full speed down to a couple of cm/s in the crawl).
+Nothing is looped or put on a timer, so the rhythm *is* the physics: a rattle
+that slows into countable ticks, then single heavy clicks, then the one it fails
+to clear. The click is synthesised at start-up (no audio files ship with the
+app) from a leather snap, a ringing steel pin and the wheel's wooden body, in
+five variants played through a small polyphonic voice pool so a fast spin does
+not sound like a machine gun. **◎ WHEEL → LOOK & SOUND** turns it on or off and
+sets its loudness relative to the show volume; mute silences it too.
+
+### What a spin looks like
+
+* **Motion blur.** A camera or an eye integrates over time, so a fast wheel
+  smears. Several sub-frame positions spanning a 234° film shutter are
+  averaged, so speed reads as speed instead of as a strobe. The sample count
+  adapts to the wheel's pixel size so a 4K screen stays inside the frame budget.
+* **Lighting that does not rotate:** a key light and a rim vignette over a face
+  that does, lacquer-shaded slices, a brushed metal frame, a drop shadow and a
+  specular hub — the cues that make a flat disc read as an object.
+* **Marquee bulbs** that shimmer when idle, chase at the wheel's own speed while
+  it spins, and flash in the winner's colour.
+* **A precise frame timer.** Windows snaps ordinary timers to its 15.6 ms tick,
+  so a "16 ms" frame alternated between 15.6 and 31.2 ms and the wheel juddered.
+* The static layers (frame, lighting, hub) are painted once per size, which
+  halved the cost of a frame.
 
 ### Why the old wheel felt like it was shuffling
 
@@ -100,6 +152,8 @@ A robust video playback and hardware testing environment (ported from `AdvancedV
 ├── widgets.py         # Custom UI elements (LEDs, Timelines, Palette Editors).
 ├── config.py          # Data models: WheelSettings, HardwareTrigger, VideoScenario.
 ├── esp_link.py        # Hardware communication bridge for the ESP32 RelayBank.
+├── audio_router.py    # Keeps every sound on the playback device in use (headphones!).
+├── wheel_audio.py     # Synthesised peg clicks, driven by the solver's collisions.
 ├── rng.py             # Entropy service (OS CSPRNG).
 └── start.bat          # Windows launcher.
 ```
@@ -177,6 +231,7 @@ when reset.
 | `←` `→` | Seek 5 s (relay state recomputed for that moment) |
 | `F` | Video fit: fit / fill / stretch |
 | `T` | Toggle transport bar · `H` help |
+| `D` | Show which sound device is playing (and whether it is automatic or pinned) |
 | `Esc` | Settings · `F11` fullscreen |
 
 Kiosk touch: five taps in the top-left corner also opens settings.
@@ -301,6 +356,21 @@ A flapper strong enough to hold the wheel quantises the resting angle to the gap
 * **Physics** — the rigid body is integrated to a standstill; whatever is under the pointer wins. Verified uniform above.
 * **Draw** — winner drawn with the exact weights first, then animated onto it. Use it when the odds must be exactly the configured percentages to the last decimal.
 
+The draw animation used to be a quintic ease-out: full speed at the very first
+frame (a wheel that teleports to speed) and a mathematically smooth tail no real
+wheel has. It is now **physically shaped** (`wheel_physics.DrawMotion`): a hand
+push that accelerates the wheel from rest, then a coast-down integrated from
+`dω/dt = −(dry + viscous·ω + air·ω²) / I` with this spin's own randomly drawn
+losses — air drag dominates at speed, dry friction in the crawl — and in about
+three spins out of five a climb over one more peg that fails and **rocks back**
+(`x(τ) = o·e^(−ζωₙτ)·(cos ω_dτ + (ζωₙ/ω_d)·sin ω_dτ)`), joined without a jump in
+position or speed. The path is integrated once in real units and then stretched
+to start where the wheel is, take the drawn duration and finish on the drawn
+angle **exactly** (verified to 0.0° over 300 random paths). The overshoot never
+reaches the slice edge, so the slice under the pointer at rest is always the one
+that was drawn. Draw mode also spins either way, clicks on every peg it passes
+and flicks the flapper, just like physics mode.
+
 ---
 
 ## 🛠️ Development & Extending
@@ -392,6 +462,54 @@ if it still will not move it hands the remainder of the cue to the wall clock.
 The hardware is the point of the show, so it keeps firing even when the picture
 cannot.
 
+An unexpected Python error inside a button handler or timer no longer ends the
+show either. PyQt6 normally answers one by aborting the whole process; the app
+now writes it to `errors.log` beside `settings.json`, reports it in the settings
+status line, and keeps running.
+
+## ⏱ Triggers land on the frame
+
+* **Per-relay lead time.** Real actuators are late: a fog machine heats, a
+  valve opens, a motor spins up. Each relay on the **⚡ ESP** page has a
+  **LEAD** time (ms); every trigger for that relay goes out that much *before*
+  its timestamp, so the effect lands on the frame instead of after it. Seeking,
+  skipping, the picture-less cue and the Trigger Tester all use the same
+  lead-adjusted time, and the tester's table shows the lead next to each
+  trigger.
+* **10 ms precise trigger clock** with decoder-position interpolation.
+  `QMediaPlayer.position()` advances in steps, and the old 33 ms coarse timer
+  (really 31–47 ms on Windows) let a trigger go out most of a video frame late,
+  by a different amount every run. Between position steps the clock is now
+  extrapolated at the playback rate (never more than 120 ms, so a frozen decoder
+  still looks frozen to the stall detector).
+* **Straight to the board.** A fired trigger is pushed to the relay bank
+  immediately instead of waiting for its next 40 ms poll.
+* **Pausing releases the relays** (🎛 SHOW, on by default): a paused clip no
+  longer leaves fans, motors or lights running on a frozen frame. The cue's
+  state is kept, and comes back the instant you resume.
+
+## 🐛 Fixed in the realism & reliability pass
+
+| Problem | What happened | Now |
+|---|---|---|
+| Headphones ignored | Audio bound to the default device at launch; restart needed | Follows the device live (see top) |
+| Same clip twice stalled | Qt ignores `setSource()` with the URL it already has, so a repeat sat on GET READY for its full 8 s timeout | Re-uses the open clip at once |
+| Zero chances rewritten | A question whose answers were all 0 had them saved back as 100 | Equal for that spin only; config untouched |
+| Watchdog fired on a still wheel | Sized without the *Hold Before Result* time; with a long hold it rescued a wheel that was sitting on its answer | Includes the hold |
+| Break ran long, showed "0" | Counted down by summing timer ticks (stretched in the background) and rounded | Monotonic deadline, rounded up |
+| Pause at 2× jumped the cue | Picture-less clock ignored the rate while paused and after a stall hand-over | One anchored clock for every pause, seek and rate change |
+| Loop count 0 | Counter went negative, status read "1 of 0" | At least one play |
+| Duplicate question | `list.index()` matched an equal copy and sent the flow back | Matched by identity |
+| Lost wheel result | A rebuild held during a failed spin swallowed the result | Exactly one result, always |
+| Tester left relays on | A clip running off its real end missed the OUT check | `EndOfMedia` handled like trim OUT |
+| Tester ignored volume changes | Volume/mute were read once | Follows the show live |
+| Speed box stale | Stayed at 2.00× after the engine reset to 1× | Synced from the engine |
+| Bench sequence drifted | Summed clamped ticks; steps typed out of order fired out of order | Monotonic start, time order |
+| Hand holds stretched | Same clamped-tick counting | Deadlines |
+| Heartbeat could exceed the firmware timeout | Up to 5 s allowed against a 1.5 s board watchdog | Capped at 1.2 s, in the UI and when loading |
+| Corrupt settings wiped | A bad `settings.json` was replaced by defaults | Kept and backed up; Settings → Load refuses to apply an unreadable file |
+| Fragile config values | A text or NaN in a number field crashed the load | Each value validated and clamped on its own |
+
 ## 🐞 Fixed: the trigger dropdown lied
 
 Every trigger row displayed *Relay 1 — ON* regardless of what was stored, while
@@ -452,3 +570,7 @@ makes `verify.py` report it immediately.
 | Relays never move | Line ending without a carriage return, or wrong pins. |
 | Boot loop with `E BOD` | A brownout register write (removed), or genuinely insufficient power. |
 | Black video | Prefer H.264 MP4 and run `pip install -U PyQt6`; the FFmpeg backend arrived in Qt 6.5. |
+| Sound stays on the speakers when headphones connect | The output is pinned: **🎛 SHOW → SOUND OUTPUT → Automatic**. Press `D` on the show screen to see the device in use. |
+| No peg clicks | **◎ WHEEL → LOOK & SOUND → Peg clicks**, its volume slider, and the show's mute. |
+| An effect fires late on the bench | Measure the actuator's delay and enter it as the relay's **LEAD** time on the ⚡ ESP page. |
+| `[Error] ... the show keeps running` | A bug was caught instead of crashing the show; the traceback is in `errors.log` next to `settings.json`. |

@@ -15,6 +15,10 @@ Port of AdvancedVideoControls.cs + AdvancedVideoControlsEditor.cs:
     playback-speed presets, relay LEDs, and trim IN/OUT editing from the
     playhead.
   * 'Live hardware' really drives the ESP32 relays while testing.
+  * Triggers fire at their relay's lead-adjusted time, exactly as in the show,
+    so what you verify here is what the audience gets.
+  * The preview follows the show's volume and mute live, and plays through
+    whichever output device the AudioRouter has chosen.
 """
 
 from __future__ import annotations
@@ -50,7 +54,7 @@ class TestModePanel(QWidget):
 
     def __init__(self, cfg: AppConfig, relay_bank: RelayBank,
                  engine_relay_source: Callable[[], Tuple[bool, bool]],
-                 parent=None):
+                 parent=None, router=None):
         super().__init__(parent)
         self.cfg = cfg
         self.bank = relay_bank
@@ -73,6 +77,10 @@ class TestModePanel(QWidget):
         self.audio.setVolume(max(0.0, min(1.0, cfg.ui.volume)))
         self.audio.setMuted(bool(cfg.ui.muted))
         self.player.setAudioOutput(self.audio)
+        # Headphones plugged in mid-test move the preview with everything else.
+        self.router = router
+        if router is not None:
+            router.attach(self.audio)
         self.video_widget = QVideoWidget()
         self.video_widget.setMinimumHeight(300)
         self.video_widget.setSizePolicy(QSizePolicy.Policy.Expanding,
@@ -85,7 +93,8 @@ class TestModePanel(QWidget):
             lambda _e, msg: self.log.emit(f"[TestMode] media error: {msg}"))
 
         self._tick_timer = QTimer(self)
-        self._tick_timer.setInterval(33)
+        self._tick_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._tick_timer.setInterval(16)
         self._tick_timer.timeout.connect(self._update_tick)
 
         self._build_ui()
@@ -465,10 +474,25 @@ class TestModePanel(QWidget):
                       f"IN:{scenario.start_time:.2f}s  "
                       f"OUT:{scenario.end_time:.2f}s")
 
+    def sync_audio(self, volume: float, muted: bool):
+        """Follow the show's volume / mute live (GameEngine.volume_changed)."""
+        try:
+            self.audio.setVolume(max(0.0, min(1.0, float(volume))))
+            self.audio.setMuted(bool(muted))
+        except RuntimeError:
+            pass
+
     def _on_media_status(self, status):
         if self._preparing and status in _LOADED:
             self._preparing = False
             self._on_test_prepared()
+        elif (status == QMediaPlayer.MediaStatus.EndOfMedia
+                and self.test_mode_active):
+            # The clip ran off its real end (no OUT point, or OUT past the end).
+            # The tick only catches that if it happens to sample the last 80 ms,
+            # which it misses whenever the clip's duration is reported a little
+            # long -- leaving the relays wherever the last trigger put them.
+            self._stop_at_out()
         elif status == QMediaPlayer.MediaStatus.InvalidMedia and self._preparing:
             self._preparing = False
             self.log.emit("[TestMode] Could not open the video file.")
@@ -539,27 +563,39 @@ class TestModePanel(QWidget):
             near_clip_end = (self._duration > 0
                              and pos >= self._duration - 0.08)
             if pos >= trim_end or near_clip_end:
-                # ---- stop at trim OUT --------------------------------------
-                self.player.pause()
-                self.player.setPosition(int(trim_start * 1000))
-                self.test_scrub_time = trim_start
-                self.play_btn.setText("\u25b6  PLAY")
-                # FIX preserved: force relays OFF unconditionally — never
-                # EvaluateRelaysAt(trimStart) here.
-                if any(self.test_relays.values()):
-                    self.test_relays = {rid: False
-                                        for rid in self.test_relays}
-                    self._apply_relays()
-                self._update_trigger_status()
+                self._stop_at_out()
                 return
 
-            for trig in s.sorted_triggers():
-                if not trig.has_fired and pos >= trig.timestamp:
+            relays = self.cfg.esp.relays
+            for trig in self._firing_order(s):
+                if not trig.has_fired and pos >= trig.fire_time(relays):
                     trig.has_fired = True
                     self._apply_trigger(trig)
                     self._update_trigger_status()
         else:
             self.play_btn.setText("\u25b6  PLAY")
+
+    def _firing_order(self, s):
+        relays = self.cfg.esp.relays
+        return sorted(s.sorted_triggers(), key=lambda t: t.fire_time(relays))
+
+    def _stop_at_out(self):
+        """Trim OUT (or the clip's real end): pause, rewind to IN, relays OFF."""
+        s = self._scenario()
+        if s is None:
+            return
+        trim_start, _trim_end = self._trim_bounds(s)
+        self.player.pause()
+        self.player.setPosition(int(trim_start * 1000))
+        self.test_scrub_time = trim_start
+        self.timeline.set_playhead(trim_start)
+        self.play_btn.setText("\u25b6  PLAY")
+        # FIX preserved: force relays OFF unconditionally — never
+        # EvaluateRelaysAt(trimStart) here.
+        if any(self.test_relays.values()):
+            self.test_relays = {rid: False for rid in self.test_relays}
+            self._apply_relays()
+        self._update_trigger_status()
 
     # =====================================================================
     #  transport (TestTogglePlayPause / ScrubTo ports)
@@ -605,11 +641,12 @@ class TestModePanel(QWidget):
         self.player.setPosition(int(seconds * 1000))
         self.timeline.set_playhead(seconds)
 
+        relays = self.cfg.esp.relays
         for t in s.triggers:
             t.has_fired = False
         self._evaluate_relays_at(seconds)
         for t in s.triggers:
-            if t.timestamp <= seconds:
+            if t.fire_time(relays) <= seconds:
                 t.has_fired = True
         self._update_trigger_status()
 
@@ -653,9 +690,10 @@ class TestModePanel(QWidget):
         s = self._scenario()
         if s is None:
             return
-        rebuilt = {r.id: False for r in self.cfg.esp.relays}
-        for trig in s.triggers:
-            if trig.timestamp <= t and trig.relay_id in rebuilt:
+        relays = self.cfg.esp.relays
+        rebuilt = {r.id: False for r in relays}
+        for trig in self._firing_order(s):
+            if trig.fire_time(relays) <= t and trig.relay_id in rebuilt:
                 rebuilt[trig.relay_id] = bool(trig.state)
         if rebuilt != self.test_relays:
             self.test_relays = rebuilt
@@ -686,6 +724,8 @@ class TestModePanel(QWidget):
     def _apply_relays(self):
         for rid, led in self.leds.items():
             led.set_state(bool(self.test_relays.get(rid, False)))
+        if self.test_mode_active and self.bank.game_source == self._relay_source:
+            self.bank.poke()            # live hardware: out now, not next poll
 
     # =====================================================================
     #  trim edits + trigger views
@@ -716,9 +756,14 @@ class TestModePanel(QWidget):
         triggers = s.sorted_triggers() if (s and self.test_mode_active) else []
 
         self.trigger_table.setRowCount(len(triggers))
+        relays = self.cfg.esp.relays
         for i, t in enumerate(triggers):
-            self.trigger_table.setItem(i, 0,
-                                       QTableWidgetItem(f"{t.timestamp:7.2f}s"))
+            text = f"{t.timestamp:7.2f}s"
+            lead = t.timestamp - t.fire_time(relays)
+            if lead > 0.0005:
+                # shown so an early-looking fire in the table is not a mystery
+                text += f"  (−{lead * 1000:.0f} ms)"
+            self.trigger_table.setItem(i, 0, QTableWidgetItem(text))
             self.trigger_table.setItem(
                 i, 1, QTableWidgetItem(t.label(self.cfg.esp.relays)))
 
@@ -743,9 +788,10 @@ class TestModePanel(QWidget):
         s = self._scenario()
         triggers = s.sorted_triggers() if (s and self.test_mode_active) else []
 
+        relays = self.cfg.esp.relays
         next_idx = None
         for i, t in enumerate(triggers):
-            if not t.has_fired and t.timestamp > self.test_scrub_time:
+            if not t.has_fired and t.fire_time(relays) > self.test_scrub_time:
                 next_idx = i
                 break
         self.timeline.set_triggers(triggers, next_idx)
@@ -760,7 +806,7 @@ class TestModePanel(QWidget):
             return
 
         for i, t in enumerate(triggers):
-            if t.has_fired and t.timestamp <= self.test_scrub_time:
+            if t.has_fired and t.fire_time(relays) <= self.test_scrub_time:
                 item = QTableWidgetItem("\u2713  FIRED")
                 item.setForeground(QColor("#43d17c"))
             elif i == next_idx:
@@ -776,6 +822,11 @@ class TestModePanel(QWidget):
         """Settings window is closing — never leave test relays live."""
         if self.test_mode_active:
             self.exit_test_mode(silent=True)
+
+    def release_audio(self):
+        """Stop routing this panel's audio (it is about to be destroyed)."""
+        if self.router is not None:
+            self.router.detach(self.audio)
 
     def hideEvent(self, event):
         self.shutdown()

@@ -287,6 +287,10 @@ class _PymunkSim:
         self.strikes = 0
         self.settled = True
         self.blew_up = False
+        # Set to a list by the renderer to receive (time, impact m/s) for every
+        # peg strike — the click track. None (the default) records nothing, so
+        # the thousands of spins in the self test cost no memory.
+        self.hits: Optional[list] = None
         self._stream = None
         self._noise = 0.0
         self._push_left = 0.0
@@ -338,6 +342,27 @@ class _PymunkSim:
 
         def _on_hit(arbiter, spc, data):
             self.strikes += 1
+            hits = self.hits
+            if hits is None:
+                return
+            # How hard was it struck? The relative velocity of the two bodies
+            # at the contact, along the contact normal — the quantity that
+            # actually decides how loud a strike is.
+            try:
+                points = arbiter.contact_point_set.points
+                body_a, body_b = arbiter.bodies
+                if points:
+                    p = points[0].point_a
+                    rel = (body_b.velocity_at_world_point(p)
+                           - body_a.velocity_at_world_point(p))
+                    n = arbiter.normal
+                    speed = abs(rel.x * n.x + rel.y * n.y)
+                else:
+                    speed = abs(wheel.angular_velocity) * PEG_RING
+            except Exception:                              # noqa: BLE001
+                speed = abs(wheel.angular_velocity) * PEG_RING
+            if len(hits) < 512:
+                hits.append((self.elapsed, speed))
         space.on_collision(None, None, begin=_on_hit)
 
         self.space, self.wheel, self.flapper = space, wheel, flapper
@@ -361,6 +386,8 @@ class _PymunkSim:
         self._leftover = 0.0
         self.blew_up = False
         self.settled = False
+        if self.hits is not None:
+            self.hits.clear()
         return p
 
     def force_settle(self):
@@ -525,18 +552,24 @@ class _AnalyticSim:
         self.strikes = 0
         self.settled = True
         self.blew_up = False
+        self.hits: Optional[list] = None
         self._stream = None
         self._noise = 0.0
         self._push_left = 0.0
         self._still_for = 0.0
         self._leftover = 0.0
         self._w = 0.0               # rad/s, clockwise positive
+        self._peg_slot = 0
 
     def launch(self, ws, profile=None, stream=None) -> SpinProfile:
         p = profile or draw_profile(ws)
         self.profile = p
         self._stream = stream if stream is not None else entropy.spin_stream()
         self._w = 0.0
+        self._peg_slot = math.floor((self.angle + p.peg_phase)
+                                    / (360.0 / p.peg_count))
+        if self.hits is not None:
+            self.hits.clear()
         self.omega = 0.0
         self.elapsed = 0.0
         self.revolutions = 0.0
@@ -599,7 +632,10 @@ class _AnalyticSim:
         kick = math.sin(phase * 2.0 * math.pi)
         if speed > 0.05:
             torque -= math.copysign(p.bearing_torque * 0.5 * abs(kick), w)
-            self.strikes += 1 if phase < h * 60.0 else 0
+            # one strike per peg crossing, not one per substep near a peg
+            crossed = (abs(w) * _RAD * h) / spacing
+            if phase < crossed or phase > 1.0 - crossed:
+                self.strikes += 1
         self.flapper_angle = 14.0 * kick
 
         gain = math.sqrt(speed / 8.0)
@@ -619,6 +655,14 @@ class _AnalyticSim:
         self.omega = w * _RAD
         self.angle = (self.angle + w * _RAD * h) % 360.0
         self.revolutions += abs(w) * h / (2.0 * math.pi)
+
+        # A peg passing under the flapper is a strike, here as in the real
+        # solver — counted on the crossing itself rather than estimated.
+        slot = math.floor((self.angle + p.peg_phase) / spacing)
+        if slot != self._peg_slot:
+            self._peg_slot = slot
+            if speed > 0.05 and self.hits is not None and len(self.hits) < 512:
+                self.hits.append((self.elapsed, speed * PEG_RING * 0.6))
 
         if abs(w) < _REST_OMEGA:
             self._still_for += h
@@ -664,6 +708,123 @@ def backend_note() -> str:
             "instead. Same torque model and the same kind of stop, but the peg "
             "strikes are modelled rather than solved, so it is less chaotic. "
             "Install it with:  pip install pymunk")
+
+
+# ================================================== draw mode, physically shaped
+class DrawMotion:
+    """The animation draw mode plays once the winner is known.
+
+    It used to be a quintic ease-out: maximum speed at t = 0 (a wheel that
+    teleports to full speed), and a mathematically smooth tail that no real
+    wheel produces. This builds the path the way the physics mode would:
+
+      push      the hand accelerates the wheel over its push time, hardest at
+                first and easing off as the rim catches up with the hand
+      coast     d(omega)/dt = -(dry + viscous*omega + air*omega^2) / I with this
+                spin's own randomly drawn losses — air drag dominates at speed,
+                dry friction in the crawl, so it slows quickly at first and then
+                lingers, exactly the shape of a real coast-down
+      rock      optionally the wheel climbs one more peg, fails, and rolls back
+                against the flapper: a damped return from a small overshoot
+
+    The path is integrated once in real units, then stretched in time and angle
+    so it starts where the wheel is, takes the chosen duration and finishes on
+    the pre-drawn angle exactly. Stretching changes the scale, not the shape.
+    """
+
+    SAMPLES = 600
+
+    def __init__(self, start: float, travel: float, duration: float,
+                 push_time: float, overshoot: float, rng):
+        self.start = float(start)
+        self.direction = 1.0 if travel >= 0 else -1.0
+        self.travel = abs(float(travel))
+        self.overshoot = max(0.0, float(overshoot))
+
+        # damped rock-back: starts at +overshoot with zero velocity, so it joins
+        # the coast without a jump in either position or speed
+        self._zeta = rng.uniform(0.34, 0.48)
+        self._wd = math.pi / rng.uniform(0.30, 0.40)
+        self._wn = self._wd / math.sqrt(1.0 - self._zeta ** 2)
+        if self.overshoot > 0.0:
+            # run until the wobble is below 0.05 degrees, i.e. invisible
+            decay = self._zeta * self._wn
+            self.rock_time = max(0.4, min(1.8, math.log(
+                max(1.0001, self.overshoot / 0.05)) / decay))
+        else:
+            self.rock_time = 0.0
+        self.duration = max(0.6, float(duration))
+        self.main_time = max(0.5, self.duration - self.rock_time)
+
+        # ---- integrate one physical coast-down, in SI units ----------------
+        inertia = WHEEL_MOMENT
+        w0 = rng.uniform(10.0, 14.0)                     # rad/s
+        dry = rng.uniform(0.55, 1.25)
+        visc = rng.uniform(0.20, 0.42)
+        air = rng.uniform(0.013, 0.030)
+        t_push = max(0.15, min(1.2, float(push_time)))
+        ts, th = [0.0], [0.0]
+        t, theta = 0.0, 0.0
+        dt = 1.0 / 400.0
+        # push: omega = w0 * (1 - (1 - t/tp)^2)  -> hardest at first
+        n_push = max(4, int(t_push / dt))
+        for i in range(1, n_push + 1):
+            tt = i * dt
+            u = min(1.0, tt / t_push)
+            w = w0 * (1.0 - (1.0 - u) ** 2)
+            theta += w * dt
+            t = tt
+            ts.append(t)
+            th.append(theta)
+        w = w0
+        guard = 0
+        while w > 0.0 and guard < 400000:
+            guard += 1
+            decel = (dry + visc * w + air * w * w) / inertia
+            w = max(0.0, w - decel * dt)
+            theta += w * dt
+            t += dt
+            ts.append(t)
+            th.append(theta)
+        total_t, total_th = max(1e-6, t), max(1e-6, theta)
+
+        # resample onto a uniform grid of normalised time -> normalised angle
+        self._table = []
+        j = 0
+        for k in range(self.SAMPLES + 1):
+            target = total_t * k / self.SAMPLES
+            while j < len(ts) - 2 and ts[j + 1] < target:
+                j += 1
+            t0, t1 = ts[j], ts[j + 1]
+            f = 0.0 if t1 <= t0 else (target - t0) / (t1 - t0)
+            self._table.append((th[j] + (th[j + 1] - th[j]) * f) / total_th)
+        self._table[-1] = 1.0
+
+    def _main(self, u: float) -> float:
+        u = max(0.0, min(1.0, u))
+        x = u * self.SAMPLES
+        i = min(self.SAMPLES - 1, int(x))
+        f = x - i
+        return self._table[i] + (self._table[i + 1] - self._table[i]) * f
+
+    def angle_at(self, t: float) -> float:
+        """Unwrapped wheel angle (degrees) at `t` seconds into the spin."""
+        span = self.travel + self.overshoot
+        if t < self.main_time:
+            along = span * self._main(t / self.main_time)
+        elif self.rock_time > 0.0 and t < self.main_time + self.rock_time:
+            tau = t - self.main_time
+            env = math.exp(-self._zeta * self._wn * tau)
+            x = self.overshoot * env * (
+                math.cos(self._wd * tau)
+                + (self._zeta * self._wn / self._wd) * math.sin(self._wd * tau))
+            along = self.travel + x
+        else:
+            along = self.travel
+        return self.start + self.direction * along
+
+    def finished(self, t: float) -> bool:
+        return t >= self.main_time + self.rock_time
 
 
 # ============================================================== slice geometry

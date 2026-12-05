@@ -5,3 +5,7 @@ __pycache__/
 # Written at runtime next to the app
 settings.json.tmp
 .write_probe.tmp
+
+# Runtime diagnostics and backups of unreadable settings files
+errors.log
+*.unreadable-*.json

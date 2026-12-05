@@ -19,11 +19,12 @@ output item (QGraphicsVideoItem).
 
 from __future__ import annotations
 
+import math
 import os
 import time
 from typing import List, Optional, Tuple
 
-from PyQt6.QtCore import QObject, QTimer, QUrl, pyqtSignal
+from PyQt6.QtCore import QObject, Qt, QTimer, QUrl, pyqtSignal
 from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
 
 from rng import entropy
@@ -41,6 +42,12 @@ S_BREAK = "BreakCooldown"
 
 _LOADED = (QMediaPlayer.MediaStatus.LoadedMedia,
            QMediaPlayer.MediaStatus.BufferedMedia)
+# Ready to play again without a reload: Qt keeps the media open after stop().
+_REUSABLE = _LOADED + (QMediaPlayer.MediaStatus.EndOfMedia,)
+
+PLAY_TICK_MS = 10          # trigger resolution; see _playing_tick
+TIMECODE_EVERY = 0.066     # s; the on-screen clock does not need 100 Hz
+INTERP_CAP = 0.12          # s; never extrapolate the decoder clock further
 
 
 class GameEngine(QObject):
@@ -108,17 +115,34 @@ class GameEngine(QObject):
         self._spin_rescued = False
         self._prepare_attempt = 0
         self._tried_paths: set = set()
+        # The picture-less cue runs on a wall clock kept as an anchor: "at
+        # monotonic time T the cue was at clip second P". Position is
+        # P + (now - T) * rate, or just P while paused. Every change of rate,
+        # seek, pause or resume re-anchors, so the clock can never jump.
         self._virtual = False            # running the cue without a decoder
-        self._virtual_started = 0.0
+        self._v_pos = 0.0                # clip seconds at the anchor
+        self._v_t = 0.0                  # monotonic seconds at the anchor
+        self._v_paused = False
         self._virtual_length = 0.0
-        self._virtual_paused_at = 0.0
+        # Decoder position interpolation (see _decoder_position).
+        self._raw_pos = -1.0
+        self._raw_t = 0.0
+        self._last_timecode = 0.0
+        # Paused with the relays released; relay_states() reports all OFF.
+        self._suspended = False
+        self._break_deadline = 0.0
         self._last_pos = -1.0
         self._stall_since = 0.0
         self._stall_fixes = 0
         self._break_left = 0.0
 
-        self._play_timer = QTimer(self)       # Update() while Playing
-        self._play_timer.setInterval(33)
+        # Update() while Playing. A coarse 33 ms timer on Windows is really
+        # 31-47 ms, so a trigger could go out most of a video frame late, and
+        # the error changed from run to run. 10 ms on a precise timer, plus
+        # position interpolation, keeps every cue within a few milliseconds.
+        self._play_timer = QTimer(self)
+        self._play_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._play_timer.setInterval(PLAY_TICK_MS)
         self._play_timer.timeout.connect(self._playing_tick)
 
         self._break_timer = QTimer(self)
@@ -138,8 +162,54 @@ class GameEngine(QObject):
             self.relays.pop(stale, None)
 
     def relay_states(self) -> dict:
-        """RelayBank.game_source — the 'True State' the hardware must match."""
+        """RelayBank.game_source — the 'True State' the hardware must match.
+
+        While the clip is paused with "pause releases relays" on, everything
+        reads OFF: a fan or a motor should not keep running on a frozen frame.
+        The cue's own state is kept, and comes back the moment play resumes.
+        """
+        if self._suspended:
+            return {rid: False for rid in self.relays}
         return dict(self.relays)
+
+    def _emit_relays(self):
+        self.relays_changed.emit(self.relay_states())
+        self._update_status()
+
+    # ------------------------------------------------------------ clocks
+    def _vclock(self) -> float:
+        if self._v_paused:
+            return self._v_pos
+        return self._v_pos + (time.monotonic() - self._v_t) * self._playback_rate
+
+    def _vclock_set(self, pos: float, paused: Optional[bool] = None):
+        self._v_pos = float(pos)
+        self._v_t = time.monotonic()
+        if paused is not None:
+            self._v_paused = bool(paused)
+
+    def _decoder_position(self) -> Tuple[float, float]:
+        """(raw, interpolated) decoder position in seconds.
+
+        QMediaPlayer.position() advances in steps — roughly once per decoded
+        frame or audio buffer — so sampling it every 10 ms sees the same value
+        several times and then a jump. Between steps the true position keeps
+        moving at the playback rate, so it is extrapolated from the moment the
+        raw value last changed, never by more than INTERP_CAP (a frozen decoder
+        must still look frozen to the stall detector, which uses the raw value).
+        """
+        raw = self.player.position() / 1000.0
+        now = time.monotonic()
+        if raw != self._raw_pos:
+            self._raw_pos = raw
+            self._raw_t = now
+            return raw, raw
+        ahead = min(INTERP_CAP, (now - self._raw_t)) * self._playback_rate
+        return raw, raw + ahead
+
+    def _reset_interp(self):
+        self._raw_pos = -1.0
+        self._raw_t = time.monotonic()
 
     def _later(self, delay_s: float, fn):
         ep = self._epoch
@@ -161,7 +231,7 @@ class GameEngine(QObject):
     def _update_status(self):
         self.status_updated.emit({
             "video": self.current_video.wheel_label if self.current_video else "...",
-            "relays": dict(self.relays),
+            "relays": self.relay_states(),
             "break_label": self.break_label,
             "loops_done": self.total_loops - self.loops_remaining,
             "loops_total": self.total_loops,
@@ -216,7 +286,9 @@ class GameEngine(QObject):
         self._spin_serial += 1                 # invalidate any pending spin
         self._preparing = False
         self._virtual = False
-        self._virtual_paused_at = 0.0
+        self._v_paused = False
+        self._suspended = False
+        self._reset_interp()
         self._prepare_attempt = 0
         self._tried_paths = set()
         self._last_pos = -1.0
@@ -282,8 +354,16 @@ class GameEngine(QObject):
         # video updates the wheel instead of leaving a stale "Demo Video A".
         self._skips = 0                  # a question was asked: reset the guard
         self._current_answers = answers
-        self._current_pieces = [(a.resolve_label(self.cfg.playlist),
-                                 max(0.0, a.chance_weight)) for a in answers]
+        weights = [max(0.0, a.chance_weight) for a in answers]
+        if sum(weights) <= 0.0:
+            # Every answer is zeroed. Rather than refuse, treat them as equal --
+            # without writing that back into the question, which used to turn
+            # a deliberate 0 into a saved 100 the next time settings were saved.
+            weights = [1.0] * len(answers)
+            self.log.emit(f"Every answer on '{q.text}' has a zero chance — "
+                          f"treating them as equal for this spin.")
+        self._current_pieces = [(a.resolve_label(self.cfg.playlist), w)
+                                for a, w in zip(answers, weights)]
         self.wheel_reset.emit()          # never spin a wheel that is still going
         self.wheel_rebuild.emit(list(self._current_pieces))
 
@@ -310,14 +390,8 @@ class GameEngine(QObject):
             return []
         pool = [a for a in q.answers if a.chance_weight > 0.0]
         if not pool:
-            # Everything is zeroed. Rather than refuse, treat them as equal --
-            # that is what the wheel draws in this case anyway.
+            # Everything is zeroed: offer them all, equally (see load_question).
             pool = list(q.answers)
-            for a in pool:
-                a.chance_weight = 100.0
-            if pool:
-                self.log.emit(f"Every answer on '{q.text}' had a zero chance — "
-                              f"treating them as equal.")
         if q.mode == "RemoveOptionAfterUse" and q.max_picks > 0:
             fresh = [a for a in pool if a.times_picked < q.max_picks]
             if fresh:
@@ -357,10 +431,12 @@ class GameEngine(QObject):
         self.log.emit(f"[{q.log_name}] -> {choice.label}")
 
         if choice.effect == "SetBreakTime":
-            self.session_break_time = choice.float_value
+            self.session_break_time = max(0.0, float(choice.float_value))
             self.break_label = choice.label
         elif choice.effect == "SetLoopCount":
-            self.loops_remaining = int(round(choice.float_value))
+            # At least one play. A 0 here used to drive the counter negative and
+            # the status bar read "1 of 0".
+            self.loops_remaining = max(1, int(round(choice.float_value)))
             self.total_loops = self.loops_remaining
         elif choice.effect == "PlayVideoFromPlaylist":
             self.saved_loop_question = q
@@ -488,11 +564,29 @@ class GameEngine(QObject):
         self.question_text.emit("GET READY")
         self._preparing = True
         self._tried_paths.add(os.path.abspath(v.path))
+        url = QUrl.fromLocalFile(os.path.abspath(v.path))
+        reuse = (self._prepare_attempt == 0 and self.player.source() == url
+                 and self.player.mediaStatus() in _REUSABLE)
         self.player.stop()
+        self._reset_interp()
+        if reuse:
+            # The same clip again -- a repeat, or the wheel picking it twice.
+            # Qt ignores setSource() with the URL it already has, so no status
+            # change ever arrives and the old build sat on GET READY for its
+            # full eight-second timeout before retrying. It is already open:
+            # carry straight on.
+            ep = self._epoch
+
+            def _ready():
+                if ep == self._epoch and self._preparing:
+                    self._preparing = False
+                    self._on_prepared()
+            QTimer.singleShot(0, _ready)
+            return
         if self._prepare_attempt > 0:
             # a re-set of the source shakes loose a backend that stalled
             self.player.setSource(QUrl())
-        self.player.setSource(QUrl.fromLocalFile(os.path.abspath(v.path)))
+        self.player.setSource(url)
         if self._prepare_attempt >= 2:
             # some backends only decode headers once playback is requested
             self.player.play()
@@ -572,8 +666,10 @@ class GameEngine(QObject):
         self._run_countdown_then(self._start_virtual_playback)
 
     def _start_virtual_playback(self):
-        self._virtual_started = time.monotonic()
-        self._virtual_paused_at = 0.0
+        v = self.current_video
+        self._vclock_set(v.start_time if v is not None else 0.0, paused=False)
+        self._suspended = False
+        self._last_timecode = 0.0
         self.playing_changed.emit(True)
         self._set_state(S_PLAYING)
         self._play_timer.start()
@@ -590,7 +686,7 @@ class GameEngine(QObject):
                 and self._preparing):
             self._prepare_failed("the decoder rejected the file")
 
-    def _check_stall(self, pos: float) -> bool:
+    def _check_stall(self, pos: float, dur: float = 0.0) -> bool:
         """Playback claims to be running but the clock is frozen.
 
         Nudge it back to life, and if it stays stuck hand the rest of the cue
@@ -636,13 +732,19 @@ class GameEngine(QObject):
 
         self.log.emit("Player will not recover — finishing this cue on the "
                       "clock so the show keeps running.")
-        remaining = 0.0
-        if v is not None:
-            end = v.end_time if v.end_time > 0 else pos + 5.0
-            remaining = max(1.0, end - pos)
+        start = v.start_time if v is not None else 0.0
+        if v is not None and v.end_time > 0:
+            end = v.end_time
+        elif dur > pos:
+            end = dur                    # the container knows how long it is
+        else:
+            end = pos + 5.0
+        remaining = max(1.0, end - pos)
         self._virtual = True
-        self._virtual_length = (pos - (v.start_time if v else 0.0)) + remaining
-        self._virtual_started = now - (pos - (v.start_time if v else 0.0))
+        self._virtual_length = (pos - start) + remaining
+        # Carry on from exactly here, at the current rate. The old conversion
+        # forgot the rate, so a stall at 2x jumped the cue forward.
+        self._vclock_set(pos, paused=False)
         self.player.stop()
         return False
 
@@ -660,8 +762,8 @@ class GameEngine(QObject):
         self._prepare_attempt = 0
         trim_start = v.start_time
         trim_end = v.end_time if v.end_time > 0 else float("inf")
-        if trim_start > 0:
-            self.player.setPosition(int(trim_start * 1000))
+        # Always: a reused player may not be sitting at zero.
+        self.player.setPosition(int(max(0.0, trim_start) * 1000))
         for t in v.triggers:
             t.has_fired = not (trim_start <= t.timestamp < trim_end)
         self._run_countdown_then(self._start_video_playback)
@@ -689,7 +791,18 @@ class GameEngine(QObject):
             _go()
 
     def _start_video_playback(self):
+        v = self.current_video
+        trim_start = v.start_time if v is not None else 0.0
         self.player.play()
+        # Some backends drop a seek issued before the first play(); the clip
+        # then opened on frame 0 with the trim-IN triggers already armed.
+        if (trim_start > 0.05
+                and abs(self.player.position() / 1000.0 - trim_start) > 0.25):
+            self.player.setPosition(int(trim_start * 1000))
+        self._suspended = False
+        self._reset_interp()
+        self._arm_seek_guard()
+        self._last_timecode = 0.0
         self.playing_changed.emit(True)
         self._set_state(S_PLAYING)
         self._play_timer.start()
@@ -705,20 +818,19 @@ class GameEngine(QObject):
             return
 
         if self._virtual:
-            if self._virtual_paused_at > 0.0:
+            if self._v_paused:
                 return                             # paused -> clock frozen
             # No decoder involved: the cue runs on a wall clock, scaled by the
             # playback rate so 2x really is twice as fast here too.
-            elapsed = (time.monotonic() - self._virtual_started) * self._playback_rate
-            pos = v.start_time + elapsed
+            pos = self._vclock()
             dur = v.start_time + self._virtual_length
         else:
             if self.player.playbackState() != \
                     QMediaPlayer.PlaybackState.PlayingState:
                 return                             # paused -> no triggers
-            pos = self.player.position() / 1000.0
+            raw, pos = self._decoder_position()
             dur = self.player.duration() / 1000.0
-            if not self._check_stall(pos):
+            if not self._check_stall(raw, dur):
                 return
 
         # IN TIMESTAMP ORDER. The list is stored in whatever order the user
@@ -727,20 +839,36 @@ class GameEngine(QObject):
         # seek -- fired them in list order. A clip with "relay ON at 2 s, OFF at
         # 8 s" typed the other way round therefore left the relay ON after
         # jumping past both. On real hardware that is a motor that does not stop.
-        for trig in v.sorted_triggers():
-            if not trig.has_fired and pos >= trig.timestamp:
+        #
+        # Each trigger goes out at its timestamp minus its relay's lead time,
+        # so a slow actuator (a fog machine heating up, a valve, a motor
+        # spinning up) can be started early and still land on the frame.
+        relays = self.cfg.esp.relays
+        for trig in self._firing_order(v):
+            if not trig.has_fired and pos >= trig.fire_time(relays):
                 trig.has_fired = True
                 self.execute_trigger(trig)
 
         trim_start = v.start_time
         trim_end = v.end_time if v.end_time > 0 else (dur if dur > 0 else 0.0)
-        self.timecode_updated.emit(max(0.0, pos - trim_start),
-                                   max(0.0, trim_end - trim_start))
+        now = time.monotonic()
+        if now - self._last_timecode >= TIMECODE_EVERY:
+            self._last_timecode = now
+            self.timecode_updated.emit(max(0.0, pos - trim_start),
+                                       max(0.0, trim_end - trim_start))
 
         reached_trim = v.end_time > 0 and pos >= v.end_time
-        reached_end = dur > 0 and pos >= dur - 0.12
+        # A wall clock knows exactly where the end is; a decoder may stop a
+        # hair short of its reported duration and never say EndOfMedia.
+        reached_end = dur > 0 and pos >= (dur if self._virtual else dur - 0.12)
         if reached_trim or reached_end:
             self.finish_video()
+
+    def _firing_order(self, v) -> List:
+        """Triggers in the order they must go out: by fire time (timestamp
+        minus lead), ties broken by timestamp, then by the order typed."""
+        relays = self.cfg.esp.relays
+        return sorted(v.sorted_triggers(), key=lambda t: t.fire_time(relays))
 
     def execute_trigger(self, trigger):
         """ExecuteTrigger port — updates the 'True State' the RelayBank mirrors."""
@@ -750,8 +878,7 @@ class GameEngine(QObject):
             return
         self.relays[trigger.relay_id] = bool(trigger.state)
         self.log.emit(f"[Trigger] {trigger.label(self.cfg.esp.relays)}")
-        self.relays_changed.emit(dict(self.relays))
-        self._update_status()
+        self._emit_relays()
 
     def finish_video(self):
         if self.state != S_PLAYING:                # double-decrement guard
@@ -766,7 +893,8 @@ class GameEngine(QObject):
         self._play_timer.stop()
         self.player.stop()
         self._virtual = False
-        self._virtual_paused_at = 0.0
+        self._v_paused = False
+        self._suspended = False
         self.set_speed(1.0)
         self._force_relays_off()
 
@@ -786,16 +914,21 @@ class GameEngine(QObject):
         self.fade_wheel.emit(True)
         if self.session_break_time > 0:
             self.question_text.emit("BREAK TIME")
+            # Against a deadline, not by adding up timer intervals: Windows
+            # stretches the timers of a window that is not in front, and a
+            # sixty-second break counted by intervals could run for minutes.
+            self._break_deadline = time.monotonic() + self.session_break_time
             self._break_left = self.session_break_time
-            self.countdown_text.emit(f"{self._break_left:.0f}")
+            self.countdown_text.emit(str(int(math.ceil(self._break_left))))
             self._break_timer.start()
         else:
             self._after_break()
 
     def _break_tick(self):
-        self._break_left -= self._break_timer.interval() / 1000.0
+        self._break_left = self._break_deadline - time.monotonic()
         if self._break_left > 0:
-            self.countdown_text.emit(f"{self._break_left:.0f}")
+            # Rounded up, so the last second reads "1" rather than "0".
+            self.countdown_text.emit(str(int(math.ceil(self._break_left))))
         else:
             self._break_timer.stop()
             self._after_break()
@@ -816,10 +949,12 @@ class GameEngine(QObject):
         if question is not None and self._usable_answers(question):
             # Re-ask the question that chose the video, and remember that it is
             # not necessarily root #0 so the flow continues from the right place.
-            try:
-                self.active_root_index = self.cfg.root_questions.index(question)
-            except ValueError:
-                self.active_root_index = 0
+            # By identity. list.index() compares with ==, and two questions
+            # with the same text and answers compare equal, so a duplicated
+            # question sent the flow back to the first copy.
+            self.active_root_index = next(
+                (i for i, rq in enumerate(self.cfg.root_questions)
+                 if rq is question), 0)
             self.load_question(question, is_root=True)
         else:
             self.load_question(self.cfg.root_questions[0], is_root=True)
@@ -842,6 +977,10 @@ class GameEngine(QObject):
         ws = self.cfg.wheel
         longest = max(float(getattr(ws, "spin_time_limit", 14.0)),
                       float(getattr(ws, "draw_max_time", 9.0)))
+        # The wheel holds still for settle_hold before it announces, and that
+        # hold (up to 5 s) used to be missing here -- with a long hold the
+        # watchdog fired while the wheel was sitting on its answer.
+        hold = max(0.0, min(5.0, float(getattr(ws, "settle_hold", 0.7))))
         ep = self._epoch
         serial = self._spin_serial
 
@@ -854,15 +993,14 @@ class GameEngine(QObject):
             self._spin_rescued = True
             self.on_wheel_result(-1)
 
-        # The wheel's own deadline is limit + 2 s; this sits comfortably after
-        # it, so in practice the wheel always answers first and this never runs.
-        self._later(longest + 6.0, _rescue)
+        # The wheel's own deadline is limit + hold + 2 s; this sits comfortably
+        # after it, so in practice the wheel always answers first.
+        self._later(longest + hold + 8.0, _rescue)
 
     def _force_relays_off(self):
         for rid in self.relays:
             self.relays[rid] = False
-        self.relays_changed.emit(dict(self.relays))
-        self._update_status()
+        self._emit_relays()
 
     # ------------------------------------------------- audio
     def set_volume(self, volume: float):
@@ -879,6 +1017,16 @@ class GameEngine(QObject):
 
     def toggle_mute(self):
         self.set_muted(not self.audio.isMuted())
+
+    def apply_audio_settings(self):
+        """Re-read volume / mute from the config (after an undo, a load or a
+        page reset replaced it underneath us). Silent when nothing changed."""
+        u = self.cfg.ui
+        volume = max(0.0, min(1.0, float(u.volume)))
+        if abs(self.audio.volume() - volume) > 1e-3:
+            self.set_volume(volume)
+        if bool(u.muted) != self.audio.isMuted():
+            self.set_muted(bool(u.muted))
 
     @property
     def is_muted(self) -> bool:
@@ -901,11 +1049,7 @@ class GameEngine(QObject):
         nothing there (or worse, re-fired every trigger at once).
         """
         if self._virtual:
-            v = self.current_video
-            base = v.start_time if v is not None else 0.0
-            if self._virtual_paused_at > 0.0:
-                return base + (self._virtual_paused_at - self._virtual_started)
-            return base + (time.monotonic() - self._virtual_started) * self._playback_rate
+            return self._vclock()
         return self.player.position() / 1000.0
 
     def duration(self) -> float:
@@ -939,13 +1083,14 @@ class GameEngine(QObject):
             t.has_fired = not (trim_start <= t.timestamp < trim_end)
         self._force_relays_off()
         if self._virtual:
-            self._virtual_started = time.monotonic()
-            if self._virtual_paused_at > 0.0:
-                self._virtual_paused_at = self._virtual_started
+            self._vclock_set(trim_start, paused=False)
         else:
             self.player.setPosition(int(trim_start * 1000))
             self.player.play()
+        self._reset_interp()
         self._arm_seek_guard()
+        self._set_suspended(False)
+        self.countdown_text.emit("")
         self.playing_changed.emit(True)
         self.log.emit(f"Restarted '{v.wheel_label}' from {trim_start:.2f}s.")
 
@@ -972,24 +1117,25 @@ class GameEngine(QObject):
             target = min(target, finite_end - 0.05)
 
         if self._virtual:
-            now = time.monotonic()
-            self._virtual_started = now - (target - trim_start) / max(0.05, self._playback_rate)
-            if self._virtual_paused_at > 0.0:
-                self._virtual_paused_at = now
+            self._vclock_set(target)
         else:
             self.player.setPosition(int(target * 1000))
+        self._reset_interp()
         self._arm_seek_guard()
 
+        # The state the cue would be in at `target`, using the same fire times
+        # (timestamp minus lead) that live playback uses.
+        relays = self.cfg.esp.relays
         rebuilt = {rid: False for rid in self.relays}
-        for t in v.sorted_triggers():
-            fired = t.timestamp <= target
-            t.has_fired = fired or not (trim_start <= t.timestamp < trim_end)
+        for t in self._firing_order(v):
+            inside = trim_start <= t.timestamp < trim_end
+            fired = inside and t.fire_time(relays) <= target
+            t.has_fired = fired or not inside
             if fired and t.relay_id in rebuilt:
                 rebuilt[t.relay_id] = bool(t.state)
         if rebuilt != self.relays:
             self.relays = rebuilt
-            self.relays_changed.emit(dict(self.relays))
-            self._update_status()
+            self._emit_relays()
 
     def seek_by(self, delta_seconds: float):
         if self.state == S_PLAYING:
@@ -1008,24 +1154,41 @@ class GameEngine(QObject):
             return
         if self._virtual:
             # picture-less cue: freeze or resume the wall clock
-            if self._virtual_paused_at > 0.0:
-                self._virtual_started += time.monotonic() - self._virtual_paused_at
-                self._virtual_paused_at = 0.0
-                self.countdown_text.emit("")
-                self.playing_changed.emit(True)
-            else:
-                self._virtual_paused_at = time.monotonic()
-                self.countdown_text.emit("PAUSED")
-                self.playing_changed.emit(False)
-            return
-        if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
-            self.player.pause()
-            self.countdown_text.emit("PAUSED")
-            self.playing_changed.emit(False)
+            pausing = not self._v_paused
+            self._vclock_set(self._vclock(), paused=pausing)
         else:
-            self.player.play()
-            self.countdown_text.emit("")
-            self.playing_changed.emit(True)
+            pausing = (self.player.playbackState()
+                       == QMediaPlayer.PlaybackState.PlayingState)
+            if pausing:
+                self.player.pause()
+            else:
+                self.player.play()
+            self._reset_interp()
+            self._arm_seek_guard()
+        self._set_suspended(pausing)
+        self.countdown_text.emit("PAUSED" if pausing else "")
+        self.playing_changed.emit(not pausing)
+
+    def is_paused(self) -> bool:
+        if self.state != S_PLAYING:
+            return False
+        if self._virtual:
+            return self._v_paused
+        return (self.player.playbackState()
+                != QMediaPlayer.PlaybackState.PlayingState)
+
+    def _set_suspended(self, paused: bool):
+        """Release (or restore) the relays for a pause, if configured to."""
+        want = bool(paused) and bool(getattr(self.cfg.ui,
+                                             "pause_releases_relays", True))
+        if want == self._suspended:
+            return
+        self._suspended = want
+        if want:
+            self.log.emit("[Pause] Relays released while paused.")
+        elif any(self.relays.values()):
+            self.log.emit("[Pause] Relays restored to the cue.")
+        self._emit_relays()
 
     def skip_to_end(self):
         """Finish this clip now, respecting loops and breaks.
@@ -1059,13 +1222,8 @@ class GameEngine(QObject):
         rate = max(0.1, min(8.0, float(speed)))
         if self._virtual and self.state == S_PLAYING:
             # Re-anchor the wall clock so the position does not jump.
-            now = time.monotonic()
-            here = self.position()
-            v = self.current_video
-            base = v.start_time if v is not None else 0.0
-            self._virtual_started = now - (here - base) / max(0.05, rate)
-            if self._virtual_paused_at > 0.0:
-                self._virtual_paused_at = now
+            self._vclock_set(self._vclock())
+        self._reset_interp()
         self._playback_rate = rate
         self.player.setPlaybackRate(rate)
         self._arm_seek_guard(0.8)

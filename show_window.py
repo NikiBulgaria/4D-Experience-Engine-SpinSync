@@ -10,23 +10,26 @@ Layers, bottom to top:
   TransportBar                  auto-hiding play / restart / skip / stop /
                                 mute / volume / seek controls
   status strip                  relay + ESP link state
+  toast                         short notices, e.g. "Sound -> Headphones"
+                                when the playback device changes
 
 Keys
   Space / Enter  START · RESET      P  pause / resume     R  restart clip
   N  skip video       S  stop        M  mute              F  cycle video fit
   ← / →  seek 5 s     ↑ / ↓ volume   T  toggle transport   H  help
-  Esc  settings       F11 fullscreen
+  D  which sound device is in use     Esc  settings       F11 fullscreen
 """
 
 from __future__ import annotations
 
 import time
 
-from PyQt6.QtCore import (QPropertyAnimation, QRectF, QSizeF, Qt, QTimer,
-                          pyqtSignal)
+from PyQt6.QtCore import (QEasingCurve, QPropertyAnimation, QRectF, QSizeF,
+                          Qt, QTimer, pyqtSignal)
 from PyQt6.QtGui import QBrush, QColor, QFont, QLinearGradient, QPainter
 from PyQt6.QtMultimediaWidgets import QGraphicsVideoItem
-from PyQt6.QtWidgets import (QComboBox, QGraphicsProxyWidget, QGraphicsScene,
+from PyQt6.QtWidgets import (QComboBox, QGraphicsOpacityEffect,
+                             QGraphicsProxyWidget, QGraphicsScene,
                              QGraphicsView, QGraphicsWidget, QHBoxLayout,
                              QLabel, QPushButton, QSizePolicy, QSlider, QStyle,
                              QWidget)
@@ -423,8 +426,29 @@ class ShowWindow(QGraphicsView):
             "<b>&larr; / &rarr;</b>  seek 5 s &nbsp;&nbsp; <b>F</b>  video fit<br>"
             "<b>[ / ]</b>  slower / faster<br>"
             "<b>T</b>  transport bar &nbsp;&nbsp; <b>H</b>  this help<br>"
-            "<b>Esc</b>  settings &nbsp;&nbsp; <b>F11</b>  fullscreen")
+            "<b>D</b>  sound device in use<br>"
+            "<b>Esc</b>  settings &nbsp;&nbsp; <b>F11</b>  fullscreen<br><br>"
+            "<span style='color:#7f8694'>Sound follows the Windows playback "
+            "device:<br>plug in headphones at any time, no restart.</span>")
         self.help_label.hide()
+
+        # ---- toast: brief notices that fade out by themselves ---------------
+        self.toast = QLabel(self)
+        self.toast.setTextFormat(Qt.TextFormat.RichText)
+        self.toast.setStyleSheet(
+            "background: rgba(8,10,14,225); color:#e8ecf2;"
+            "border:1px solid rgba(53,197,208,170); border-radius:12px;"
+            "padding:9px 18px; font-size:15px; font-weight:600;")
+        self._toast_fx = QGraphicsOpacityEffect(self.toast)
+        self._toast_fx.setOpacity(0.0)
+        self.toast.setGraphicsEffect(self._toast_fx)
+        self._toast_anim = QPropertyAnimation(self._toast_fx, b"opacity", self)
+        self._toast_anim.finished.connect(self._toast_faded)
+        self._toast_timer = QTimer(self)
+        self._toast_timer.setSingleShot(True)
+        self._toast_timer.timeout.connect(lambda: self._fade_toast(False))
+        self.toast.hide()
+        self.router = None
 
         self._hide_timer = QTimer(self)
         self._hide_timer.setSingleShot(True)
@@ -451,6 +475,42 @@ class ShowWindow(QGraphicsView):
         link.board_identity.connect(lambda _n: self._refresh_status_right())
 
         self._refresh_status_right()
+
+    # ------------------------------------------------------------ toast
+    def attach_router(self, router):
+        """Give the show the AudioRouter so D can report the device."""
+        self.router = router
+
+    def show_toast(self, html: str, seconds: float = 3.5):
+        """A small notice at the top of the screen that fades away."""
+        self.toast.setText(html)
+        self.toast.adjustSize()
+        self._place_toast()
+        self.toast.show()
+        self.toast.raise_()
+        self._toast_timer.stop()
+        self._fade_toast(True)
+        self._toast_timer.start(int(max(0.8, seconds) * 1000))
+
+    def show_audio_device(self, name: str):
+        self.show_toast(f"🔊&nbsp; Sound → <b>{name}</b>")
+
+    def _fade_toast(self, show: bool):
+        self._toast_anim.stop()
+        self._toast_anim.setDuration(220 if show else 650)
+        self._toast_anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._toast_anim.setStartValue(self._toast_fx.opacity())
+        self._toast_anim.setEndValue(1.0 if show else 0.0)
+        self._toast_anim.start()
+
+    def _toast_faded(self):
+        if self._toast_fx.opacity() <= 0.01:
+            self.toast.hide()
+
+    def _place_toast(self):
+        w = max(320, self.viewport().width())
+        h = max(240, self.viewport().height())
+        self.toast.move((w - self.toast.width()) // 2, int(h * 0.145))
 
     # ------------------------------------------------------------ fades
     def set_overlay_visible(self, show: bool):
@@ -631,6 +691,8 @@ class ShowWindow(QGraphicsView):
         self.help_label.adjustSize()
         self.help_label.move((w - self.help_label.width()) // 2,
                              (h - self.help_label.height()) // 2)
+        if self.toast.isVisible():
+            self._place_toast()
 
     def _layout_countdown(self):
         w = max(320, self.viewport().width())
@@ -698,6 +760,15 @@ class ShowWindow(QGraphicsView):
         elif key == Qt.Key.Key_H:
             self.help_label.setVisible(not self.help_label.isVisible())
             self.help_label.raise_()
+        elif key == Qt.Key.Key_D:
+            if self.router is not None:
+                self.router.refresh(announce=False)
+                how = ("following Windows" if self.router.follows_system
+                       else "pinned in Settings → Show")
+                self.show_toast(
+                    f"🔊&nbsp; Playing through "
+                    f"<b>{self.router.current_description()}</b>"
+                    f"&nbsp; <span style='color:#9aa1ad'>({how})</span>")
         else:
             super().keyPressEvent(event)
 

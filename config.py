@@ -13,9 +13,36 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
+import time
 from dataclasses import dataclass, field
 from typing import List, Optional
+
+
+def _num(d, key, default, lo=None, hi=None, cast=float):
+    """Read one number from a dict that may have been edited by hand.
+
+    A single bad value ("pin": "GPIO4", "volume": null) used to raise out of
+    from_dict and take the WHOLE configuration with it, so one typo cost you
+    every video, question and relay. Now a bad value costs only itself.
+    """
+    try:
+        value = cast(d.get(key, default))
+    except (TypeError, ValueError, AttributeError):
+        return default
+    if isinstance(value, float) and value != value:          # NaN
+        return default
+    if lo is not None:
+        value = max(lo, value)
+    if hi is not None:
+        value = min(hi, value)
+    return value
+
+
+def _choice(d, key, default, allowed):
+    value = str(d.get(key, default))
+    return value if value in allowed else default
 
 # ---------------------------------------------------------------- enums (as strings)
 
@@ -54,21 +81,33 @@ class RelayConfig:
     on_label: str = "ON"
     off_label: str = "OFF"
     test_duration: float = 3.0        # every relay owns its own test timer
+    # Actuator latency compensation, in milliseconds. A fan takes a moment to
+    # spin up, a solenoid valve a moment to open, and the UDP hop plus the
+    # relay's own contact time add to it. A trigger on this relay is fired this
+    # much EARLY so the physical effect lands on the frame it was placed on —
+    # the same pre-roll a 4D cinema programs into every effect channel.
+    lead_ms: float = 0.0
+
+    @property
+    def lead_s(self) -> float:
+        return max(0.0, float(self.lead_ms)) / 1000.0
 
     def to_dict(self):
         return {"id": self.id, "name": self.name, "pin": int(self.pin),
                 "on_label": self.on_label, "off_label": self.off_label,
-                "test_duration": float(self.test_duration)}
+                "test_duration": float(self.test_duration),
+                "lead_ms": round(float(self.lead_ms), 1)}
 
     @staticmethod
     def from_dict(d) -> "RelayConfig":
         r = RelayConfig()
         r.id = str(d.get("id", "r1"))
         r.name = str(d.get("name", r.id))
-        r.pin = int(d.get("pin", 4))
+        r.pin = _num(d, "pin", 4, 0, 48, int)
         r.on_label = str(d.get("on_label", "ON"))
         r.off_label = str(d.get("off_label", "OFF"))
-        r.test_duration = float(d.get("test_duration", 3.0))
+        r.test_duration = _num(d, "test_duration", 3.0, 0.1, 3600.0)
+        r.lead_ms = _num(d, "lead_ms", 0.0, 0.0, 5000.0)
         return r
 
 
@@ -93,10 +132,17 @@ class HardwareTrigger:
         idx = next((i for i, r in enumerate(relays) if r.id == self.relay_id), 0)
         return f"{idx + 1}{'+' if self.state else '-'}"
 
+    def fire_time(self, relays) -> float:
+        """When this trigger must actually go out: its timestamp minus the
+        relay's lead time (actuator latency compensation)."""
+        relay = next((r for r in relays if r.id == self.relay_id), None)
+        lead = relay.lead_s if relay is not None else 0.0
+        return self.timestamp - lead
+
     @staticmethod
     def from_dict(d) -> "HardwareTrigger":
         t = HardwareTrigger()
-        t.timestamp = float(d.get("timestamp", 0.0))
+        t.timestamp = _num(d, "timestamp", 0.0, 0.0)
         if "relay" in d:
             t.relay_id = str(d.get("relay", "r1"))
             t.state = bool(d.get("state", True))
@@ -145,10 +191,11 @@ class VideoScenario:
         s.skip = bool(d.get("skip", False))
         s.force_choice = bool(d.get("force_choice", False))
         s.use_custom_chance = bool(d.get("use_custom_chance", False))
-        s.chance_weight = float(d.get("chance_weight", 50.0))
-        s.start_time = float(d.get("start_time", 0.0))
-        s.end_time = float(d.get("end_time", 0.0))
-        s.triggers = [HardwareTrigger.from_dict(t) for t in d.get("triggers", [])]
+        s.chance_weight = _num(d, "chance_weight", 50.0, 0.0)
+        s.start_time = _num(d, "start_time", 0.0, 0.0)
+        s.end_time = _num(d, "end_time", 0.0, 0.0)
+        s.triggers = [HardwareTrigger.from_dict(t)
+                      for t in (d.get("triggers") or []) if isinstance(t, dict)]
         return s
 
 
@@ -185,15 +232,14 @@ class GameAnswer:
     def from_dict(d) -> "GameAnswer":
         a = GameAnswer()
         a.label = str(d.get("label", "Option"))
-        a.chance_weight = float(d.get("chance_weight", 50.0))
-        eff = d.get("effect", "None")
-        a.effect = eff if eff in ANSWER_EFFECTS else "None"
-        a.float_value = float(d.get("float_value", 0.0))
-        a.playlist_index = int(d.get("playlist_index", 0))
+        a.chance_weight = _num(d, "chance_weight", 50.0, 0.0)
+        a.effect = _choice(d, "effect", "None", ANSWER_EFFECTS)
+        a.float_value = _num(d, "float_value", 0.0)
+        a.playlist_index = _num(d, "playlist_index", 0, 0, None, int)
         a.skip_next_root = bool(d.get("skip_next_root", False))
         a.sync_label_with_video = bool(d.get("sync_label_with_video", True))
         sq = d.get("sub_question")
-        a.sub_question = GameQuestion.from_dict(sq) if sq else None
+        a.sub_question = GameQuestion.from_dict(sq) if isinstance(sq, dict) else None
         return a
 
     def resolve_label(self, playlist) -> str:
@@ -233,10 +279,10 @@ class GameQuestion:
         q = GameQuestion()
         q.text = str(d.get("text", "New Question"))
         q.log_name = str(d.get("log_name", "Q"))
-        m = d.get("mode", "InfiniteRandom")
-        q.mode = m if m in QUESTION_MODES else "InfiniteRandom"
-        q.max_picks = int(d.get("max_picks", 1))
-        q.answers = [GameAnswer.from_dict(a) for a in d.get("answers", [])]
+        q.mode = _choice(d, "mode", "InfiniteRandom", QUESTION_MODES)
+        q.max_picks = _num(d, "max_picks", 1, 0, 999, int)
+        q.answers = [GameAnswer.from_dict(a)
+                     for a in (d.get("answers") or []) if isinstance(a, dict)]
         return q
 
 
@@ -290,6 +336,16 @@ class WheelSettings:
     draw_max_time: float = 14.0
     draw_min_turns: int = 3
     draw_max_turns: int = 7
+    # ---- look & sound ---------------------------------------------------
+    # The flapper clicks on every peg it strikes, at a loudness set by how hard
+    # it was struck — synthesised, and routed to the current playback device.
+    tick_sound: bool = True
+    tick_volume: float = 0.7            # 0..1, scaled by the show volume
+    # Real cameras and eyes integrate over time: a fast wheel smears. Without
+    # it a 60 Hz display shows crisp, separate positions, which reads as
+    # stepping rather than spinning.
+    motion_blur: bool = True
+    rim_lights: bool = True             # marquee bulbs on the frame
     colors: List[str] = field(default_factory=lambda: [
         "#e74c3c", "#f39c12", "#f1c40f", "#2ecc71",
         "#1abc9c", "#3498db", "#9b59b6", "#e84393",
@@ -314,6 +370,10 @@ class WheelSettings:
             "draw_min_time": self.draw_min_time, "draw_max_time": self.draw_max_time,
             "draw_min_turns": self.draw_min_turns,
             "draw_max_turns": self.draw_max_turns,
+            "tick_sound": bool(self.tick_sound),
+            "tick_volume": round(float(self.tick_volume), 3),
+            "motion_blur": bool(self.motion_blur),
+            "rim_lights": bool(self.rim_lights),
             "colors": list(self.colors),
         }
 
@@ -374,6 +434,10 @@ class WheelSettings:
             w.draw_max_turns = max(1, min(60, int(d.get("draw_max_turns", 7))))
         except (TypeError, ValueError):
             w.draw_min_turns, w.draw_max_turns = 3, 7
+        w.tick_sound = bool(d.get("tick_sound", True))
+        w.tick_volume = num("tick_volume", 0.0, 1.0, 0.7)
+        w.motion_blur = bool(d.get("motion_blur", True))
+        w.rim_lights = bool(d.get("rim_lights", True))
         if isinstance(d.get("colors"), list) and d["colors"]:
             w.colors = [str(c) for c in d["colors"]]
         return w
@@ -436,14 +500,24 @@ class EspSettings:
     @staticmethod
     def from_dict(d) -> "EspSettings":
         e = EspSettings()
-        e.ip = str(d.get("ip", e.ip))
-        e.port = int(d.get("port", e.port))
-        e.heartbeat_rate = float(d.get("heartbeat_rate", e.heartbeat_rate))
-        e.send_delay = float(d.get("send_delay", e.send_delay))
+        e.ip = str(d.get("ip", e.ip)).strip() or e.ip
+        e.port = _num(d, "port", e.port, 1, 65535, int)
+        # The firmware drops every relay after 1.5 s of silence, so a
+        # heartbeat slower than ~1 s is a show that blacks out on its own.
+        e.heartbeat_rate = _num(d, "heartbeat_rate", e.heartbeat_rate, 0.1, 1.2)
+        e.send_delay = _num(d, "send_delay", e.send_delay, 0.005, 0.5)
         e.auto_connect = bool(d.get("auto_connect", e.auto_connect))
         e.identity_probe = bool(d.get("identity_probe", e.identity_probe))
-        if isinstance(d.get("relays"), list) and d["relays"]:
-            e.relays = [RelayConfig.from_dict(x) for x in d["relays"]]
+        relays = [RelayConfig.from_dict(x) for x in (d.get("relays") or [])
+                  if isinstance(x, dict)]
+        if relays:
+            # Duplicate ids would make two rows drive the same state slot.
+            seen = set()
+            for r in relays:
+                if r.id in seen or not r.id:
+                    r.id = next_relay_id(relays)
+                seen.add(r.id)
+            e.relays = relays
         elif "pin_relay1" in d or "relay1_name" in d:
             # upgrade a two-relay config from the Unity era, keeping the pins
             # that were already wired up
@@ -458,8 +532,9 @@ class EspSettings:
                             str(d.get("relay2_off_label", "OFF")), 3.0),
             ]
         e.test_sequence = [HardwareTrigger.from_dict(x)
-                           for x in d.get("test_sequence", [])]
-        e.test_sequence_length = float(d.get("test_sequence_length", 60.0))
+                           for x in (d.get("test_sequence") or [])
+                           if isinstance(x, dict)]
+        e.test_sequence_length = _num(d, "test_sequence_length", 60.0, 1.0, 180.0)
         e.arg_delimiter = str(d.get("arg_delimiter", e.arg_delimiter)) or " "
         e.terminator = str(d.get("terminator", e.terminator))
         # Files written by the first build carry terminator "" (no line
@@ -467,12 +542,12 @@ class EspSettings:
         # no "local_port" key, so that absence identifies them precisely.
         if "local_port" not in d and str(d.get("terminator", "")) == "":
             e.terminator = "\r\n"
-        e.local_port = int(d.get("local_port", d.get("port", 4222)))
+        e.local_port = _num(d, "local_port", e.port, 0, 65535, int)
         e.bind_local_port = bool(d.get("bind_local_port", True))
-        e.reply_timeout = float(d.get("reply_timeout", 4.0))
-        e.probe_interval = float(d.get("probe_interval", 2.5))
+        e.reply_timeout = _num(d, "reply_timeout", 4.0, 0.5, 120.0)
+        e.probe_interval = _num(d, "probe_interval", 2.5, 0.5, 30.0)
         # old files carry the 4 s window that caused the flapping
-        e.link_tolerance = float(d.get("link_tolerance", 15.0))
+        e.link_tolerance = _num(d, "link_tolerance", 15.0, 2.0, 120.0)
         e.sticky_link = bool(d.get("sticky_link", True))
         e.auto_detect_protocol = bool(d.get("auto_detect_protocol", True))
         return e
@@ -505,6 +580,17 @@ class UiSettings:
     transport_bar: bool = True          # auto-hiding on-screen control bar
     transport_autohide: float = 3.0
     settings_keeps_fullscreen: bool = False
+    # ---- audio routing ----
+    # "" follows whatever Windows calls the default playback device, live —
+    # plug headphones in mid-show and the sound moves to them. A device id pins
+    # that device (with automatic fallback while it is unplugged).
+    audio_device: str = ""
+    audio_device_name: str = ""
+    # ---- effects while paused ----
+    # Pausing the film pauses the effects: every relay is released while the
+    # clip is paused and the timeline state is restored the moment it resumes,
+    # so a seat shaker or fan does not keep running over a frozen frame.
+    pause_releases_relays: bool = True
 
     def to_dict(self):
         return {
@@ -528,13 +614,17 @@ class UiSettings:
             "transport_bar": self.transport_bar,
             "transport_autohide": self.transport_autohide,
             "settings_keeps_fullscreen": self.settings_keeps_fullscreen,
+            "audio_device": self.audio_device,
+            "audio_device_name": self.audio_device_name,
+            "pause_releases_relays": self.pause_releases_relays,
         }
 
     @staticmethod
     def from_dict(d) -> "UiSettings":
         u = UiSettings()
-        u.fade_duration = float(d.get("fade_duration", u.fade_duration))
-        u.countdown_seconds = int(d.get("countdown_seconds", u.countdown_seconds))
+        u.fade_duration = _num(d, "fade_duration", u.fade_duration, 0.0, 5.0)
+        u.countdown_seconds = _num(d, "countdown_seconds", u.countdown_seconds,
+                                   0, 10, int)
         u.break_header = str(d.get("break_header", u.break_header))
         u.loop_header = str(d.get("loop_header", u.loop_header))
         u.fullscreen_on_start = bool(d.get("fullscreen_on_start", u.fullscreen_on_start))
@@ -542,21 +632,29 @@ class UiSettings:
         u.test_live_hardware = bool(d.get("test_live_hardware", u.test_live_hardware))
         u.start_button_text = str(d.get("start_button_text", u.start_button_text))
         u.stop_button_text = str(d.get("stop_button_text", u.stop_button_text))
-        u.volume = max(0.0, min(1.0, float(d.get("volume", u.volume))))
+        u.volume = _num(d, "volume", u.volume, 0.0, 1.0)
         u.muted = bool(d.get("muted", u.muted))
-        u.show_aspect = str(d.get("show_aspect", u.show_aspect))
-        u.preview_aspect = str(d.get("preview_aspect", u.preview_aspect))
+        aspects = ("fit", "fill", "stretch")
+        u.show_aspect = _choice(d, "show_aspect", u.show_aspect, aspects)
+        u.preview_aspect = _choice(d, "preview_aspect", u.preview_aspect, aspects)
         u.timecode_enabled = bool(d.get("timecode_enabled", u.timecode_enabled))
-        u.timecode_corner = str(d.get("timecode_corner", u.timecode_corner))
-        u.timecode_opacity = float(d.get("timecode_opacity", u.timecode_opacity))
-        u.timecode_scale = float(d.get("timecode_scale", u.timecode_scale))
+        u.timecode_corner = _choice(d, "timecode_corner", u.timecode_corner,
+                                    ("top_right", "top_left", "bottom_right",
+                                     "bottom_left"))
+        u.timecode_opacity = _num(d, "timecode_opacity", u.timecode_opacity,
+                                  0.0, 1.0)
+        u.timecode_scale = _num(d, "timecode_scale", u.timecode_scale, 0.4, 3.0)
         u.timecode_show_total = bool(d.get("timecode_show_total", u.timecode_show_total))
         u.timecode_show_remaining = bool(d.get("timecode_show_remaining",
                                                u.timecode_show_remaining))
         u.transport_bar = bool(d.get("transport_bar", u.transport_bar))
-        u.transport_autohide = float(d.get("transport_autohide", u.transport_autohide))
+        u.transport_autohide = _num(d, "transport_autohide", u.transport_autohide,
+                                    0.8, 30.0)
         u.settings_keeps_fullscreen = bool(d.get("settings_keeps_fullscreen",
                                                  u.settings_keeps_fullscreen))
+        u.audio_device = str(d.get("audio_device", "") or "")
+        u.audio_device_name = str(d.get("audio_device_name", "") or "")
+        u.pause_releases_relays = bool(d.get("pause_releases_relays", True))
         return u
 
 
@@ -571,6 +669,9 @@ class AppConfig:
         self.wheel = WheelSettings()
         self.esp = EspSettings()
         self.ui = UiSettings()
+        # Set by load() when a file existed but could not be read, so the UI
+        # can say so instead of quietly showing defaults.
+        self.load_error = ""
 
     # ---- (de)serialization ------------------------------------------------
     def to_dict(self):
@@ -585,12 +686,22 @@ class AppConfig:
 
     @staticmethod
     def from_dict(d) -> "AppConfig":
+        if not isinstance(d, dict):
+            raise ValueError("the top level of the file is not a JSON object")
+
+        def section(key):
+            value = d.get(key)
+            return value if isinstance(value, dict) else {}
+
         c = AppConfig()
-        c.playlist = [VideoScenario.from_dict(x) for x in d.get("playlist", [])]
-        c.root_questions = [GameQuestion.from_dict(x) for x in d.get("root_questions", [])]
-        c.wheel = WheelSettings.from_dict(d.get("wheel", {}))
-        c.esp = EspSettings.from_dict(d.get("esp", {}))
-        c.ui = UiSettings.from_dict(d.get("ui", {}))
+        c.playlist = [VideoScenario.from_dict(x) for x in (d.get("playlist") or [])
+                      if isinstance(x, dict)]
+        c.root_questions = [GameQuestion.from_dict(x)
+                            for x in (d.get("root_questions") or [])
+                            if isinstance(x, dict)]
+        c.wheel = WheelSettings.from_dict(section("wheel"))
+        c.esp = EspSettings.from_dict(section("esp"))
+        c.ui = UiSettings.from_dict(section("ui"))
         return c
 
     # ---- disk -------------------------------------------------------------
@@ -617,19 +728,46 @@ class AppConfig:
 
     @staticmethod
     def load(path: Optional[str] = None) -> "AppConfig":
+        """Load a configuration, never at the cost of the file on disk.
+
+        This used to promise "corrupted file -> keep it, run defaults" and then
+        immediately save the defaults OVER it, so one stray comma in a
+        hand-edited settings.json erased every video, trigger and question with
+        no way back. The same path ran for Settings -> Load, which meant picking
+        a broken file there wiped that file too. A file that exists but will
+        not load is now copied aside first and never overwritten here.
+        """
         path = path or AppConfig.default_path()
-        try:
-            if os.path.exists(path) and os.path.getsize(path) > 2:
-                with open(path, "r", encoding="utf-8") as f:
+        exists = os.path.exists(path) and os.path.getsize(path) > 2
+        if exists:
+            try:
+                with open(path, "r", encoding="utf-8-sig") as f:
                     return AppConfig.from_dict(json.load(f))
-        except Exception as ex:  # corrupted file -> keep it, run defaults
-            print(f"[Config] Failed to load '{path}': {ex} — using defaults.")
+            except Exception as ex:                      # noqa: BLE001
+                backup = AppConfig._backup_bad_file(path)
+                print(f"[Config] Failed to load '{path}': {ex} — running on "
+                      f"defaults. The file was left untouched"
+                      + (f" and copied to '{backup}'." if backup else "."))
+                cfg = AppConfig.make_default()
+                cfg.load_error = str(ex)
+                return cfg
         cfg = AppConfig.make_default()
         try:
             cfg.save(path)
-        except Exception:
+        except Exception:                                # noqa: BLE001
             pass
         return cfg
+
+    @staticmethod
+    def _backup_bad_file(path: str) -> str:
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        root, ext = os.path.splitext(path)
+        target = f"{root}.unreadable-{stamp}{ext or '.json'}"
+        try:
+            shutil.copy2(path, target)
+            return target
+        except OSError:
+            return ""
 
     # ---- factory: a sensible starting configuration -----------------------
     @staticmethod
