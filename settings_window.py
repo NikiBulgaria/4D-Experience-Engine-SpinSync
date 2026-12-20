@@ -564,47 +564,12 @@ class WheelTab(QWidget):
 
         # ---------------- fairness / randomness ----------------
         lv.addWidget(header("\U0001F3B2  RANDOMNESS"))
-        rg = _form()
-        rg.addWidget(QLabel("Entropy source"), 0, 0)
-        self.entropy_combo = QComboBox()
-        self.entropy_combo.addItem("OS cryptographic (unpredictable)", "system")
-        self.entropy_combo.addItem("Fast pseudo-random (repeatable)", "fast")
-        self.entropy_combo.setCurrentIndex(0 if ws.entropy != "fast" else 1)
-        self.entropy_combo.currentIndexChanged.connect(self._entropy_changed)
-        rg.addWidget(self.entropy_combo, 0, 1)
-
-        rg.addWidget(QLabel("Outcome model"), 1, 0)
-        self.outcome_combo = QComboBox()
-        self.outcome_combo.addItem("Physics — whatever it lands on", "physics")
-        self.outcome_combo.addItem("Draw — exact odds, then animate", "draw")
-        self.outcome_combo.setCurrentIndex(1 if ws.outcome_mode == "draw" else 0)
-        self.outcome_combo.currentIndexChanged.connect(self._outcome_changed)
-        rg.addWidget(self.outcome_combo, 1, 1)
-        lv.addLayout(rg)
-
+        # There used to be a "fast, repeatable" generator on offer here. A show
+        # wheel has no use for a repeatable mode, and choosing it by accident
+        # made part of every spin replay identically each session, so the
+        # wheel always draws from the OS cryptographic pool now.
         self.entropy_note = _hint("")
         lv.addWidget(self.entropy_note)
-
-        self.draw_box = QGroupBox("DRAW-MODE SPIN LENGTH")
-        dg = _form(8, 150)
-        self.draw_min = QDoubleSpinBox(); self.draw_min.setRange(0.5, 60)
-        self.draw_min.setValue(ws.draw_min_time); self.draw_min.setSuffix(" s")
-        self.draw_min.valueChanged.connect(lambda v: self._set("draw_min_time", v))
-        self.draw_max = QDoubleSpinBox(); self.draw_max.setRange(0.5, 60)
-        self.draw_max.setValue(ws.draw_max_time); self.draw_max.setSuffix(" s")
-        self.draw_max.valueChanged.connect(lambda v: self._set("draw_max_time", v))
-        self.turn_min = QSpinBox(); self.turn_min.setRange(1, 40)
-        self.turn_min.setValue(ws.draw_min_turns)
-        self.turn_min.valueChanged.connect(lambda v: self._set("draw_min_turns", v))
-        self.turn_max = QSpinBox(); self.turn_max.setRange(1, 60)
-        self.turn_max.setValue(ws.draw_max_turns)
-        self.turn_max.valueChanged.connect(lambda v: self._set("draw_max_turns", v))
-        dg.addWidget(QLabel("Shortest spin"), 0, 0); dg.addWidget(self.draw_min, 0, 1)
-        dg.addWidget(QLabel("Longest spin"), 1, 0); dg.addWidget(self.draw_max, 1, 1)
-        dg.addWidget(QLabel("Fewest turns"), 2, 0); dg.addWidget(self.turn_min, 2, 1)
-        dg.addWidget(QLabel("Most turns"), 3, 0); dg.addWidget(self.turn_max, 3, 1)
-        self.draw_box.setLayout(dg)
-        lv.addWidget(self.draw_box)
 
         lv.addWidget(hline())
         lv.addWidget(header("\u26a1  PHYSICS"))
@@ -794,35 +759,19 @@ class WheelTab(QWidget):
         self._refresh_range()
         self.changed.emit()
 
-    def _entropy_changed(self, idx: int):
-        mode = self.entropy_combo.itemData(idx)
-        self.cfg.wheel.entropy = mode
-        entropy.set_mode(mode)
-        self._refresh_mode_ui()
-        self.changed.emit()
-
-    def _outcome_changed(self, idx: int):
-        self.cfg.wheel.outcome_mode = self.outcome_combo.itemData(idx)
-        self._refresh_mode_ui()
-        self.changed.emit()
-
     def _refresh_mode_ui(self):
         entropy.set_mode(self.cfg.wheel.entropy)
-        draw = self.cfg.wheel.outcome_mode == "draw"
-        self.draw_box.setVisible(draw)
         self.entropy_note.setText(
             f"Source: {entropy.describe()}.<br>"
-            + ("<b>Draw</b>: the winner is picked from that pool using the exact "
-               "chance weights, then the wheel is animated so it lands there. "
-               "Odds are mathematically exact and no sequence of past spins "
-               "can predict the next one."
-               if draw else
-               "<b>Physics</b>: the wheel is a rigid body in a real 2D physics "
-               "engine \u2014 a disc on a pivot, a ring of pegs, and a sprung "
-               "flapper. The app assigns torque, drag and friction; the solver "
-               "resolves the collisions. Every peg strike amplifies any "
-               "difference in the release, so the result cannot be predicted "
-               "even in principle. Prove it with the self test below."))
+            "<b>Nothing picks the winner.</b> Each spin the wheel gets a fresh "
+            "shove from that source \u2014 speed, direction, how long the hand "
+            "stays on the rim, how loose the bearing is \u2014 and a real 2D "
+            "physics engine turns it until it stops: a disc on a friction "
+            "bearing, a ring of pegs and a sprung flapper. Whatever slice is "
+            "under the pointer then is the answer. The chance numbers on the "
+            "Game Flow page only set how wide each slice is (0 % = not on the "
+            "wheel), so a wider slice wins more often for the same reason it "
+            "would on a real wheel. Check it with the self test below.")
 
     def _colors_changed(self, colors: list):
         self.cfg.wheel.colors = colors
@@ -850,15 +799,6 @@ class WheelTab(QWidget):
             self._worker.cancel()
             self.test_btn.setText("STOPPING\u2026")
             self.test_btn.setEnabled(False)
-            return
-        if self.cfg.wheel.outcome_mode == "draw":
-            self.test_result.setText(
-                "<b style='color:#ffb04a'>Draw mode is selected.</b><br>"
-                "In draw mode the winner comes straight from the cryptographic "
-                "RNG using the chance weights, so the odds are exact by "
-                "construction and there is nothing for a physics test to "
-                "measure. Switch the outcome model to <b>Physics</b> to test "
-                "the simulation.")
             return
         weights = [w for _, w in (self.sample_provider() or [])] or [1.0, 1.0]
         spins = int(self.test_count.currentData() or 800)
@@ -910,13 +850,13 @@ class WheelTab(QWidget):
             f"{w['chi2']:.1f} on {w['df']} d.f., p&nbsp;=&nbsp;"
             f"<b style='color:{colour(w['p'])}'>{w['p']:.3f}</b>"
             f"<table style='margin-top:4px'>{rows}</table><br>"
-            f"<b>Is it chaotic</b> \u2014 releasing the identical wheel with "
-            f"its speed changed by one part in a million million moves the "
-            f"landing point by <b>{c['perturbation_degrees']:.1f}&deg;</b>, an "
-            f"amplification of about ten billion times. Re-running the same "
-            f"machine with a fresh draw of bearing noise moves it "
-            f"<b>{c['fresh_noise_degrees']:.0f}&deg;</b> (90&deg; is the most "
-            f"two unrelated angles can average).<br><br>"
+            f"<b>Decided after the push</b> \u2014 the identical wheel and "
+            f"push, re-run with a fresh draw of bearing noise, stops "
+            f"<b>{c['fresh_noise_degrees']:.0f}&deg;</b> away on average "
+            f"(90&deg; would mean completely unrelated). On top of that every "
+            f"push is new, which on its own spreads the stop over several "
+            f"whole turns \u2014 that is what the correlation above "
+            f"measures.<br><br>"
             f"Typical spin {u['mean_seconds']:.1f} s, longest seen "
             f"{u['max_seconds']:.1f} s, {u['mean_turns']:.1f} turns, "
             f"{u['mean_strikes']:.0f} peg strikes.")
@@ -1562,8 +1502,8 @@ class EspTab(QWidget):
         rates = QHBoxLayout()
         rates.setSpacing(10)
         rates.addWidget(QLabel("Heartbeat"))
-        # Capped at 1.2 s: the firmware's watchdog trips at 1.5 s, and a
-        # slower heartbeat made every relay chatter off and back on.
+        # Capped at 1.2 s: the OLD firmware's failsafe trips at 1.5 s, and a
+        # slower heartbeat made every relay chatter off and back on there.
         hb = QDoubleSpinBox(); hb.setRange(0.1, 1.2); hb.setSingleStep(0.05)
         hb.setSuffix(" s"); hb.setValue(e.heartbeat_rate)
         hb.valueChanged.connect(self._hb_edited)
@@ -1574,15 +1514,34 @@ class EspTab(QWidget):
         sd.setSingleStep(0.005); sd.setSuffix(" s"); sd.setValue(e.send_delay)
         sd.valueChanged.connect(lambda v: self._esp_set("send_delay", v))
         rates.addWidget(sd)
+        rates.addSpacing(16)
+        rates.addWidget(QLabel("Relay failsafe"))
+        fs = QDoubleSpinBox(); fs.setRange(1.0, 30.0); fs.setSingleStep(0.5)
+        fs.setDecimals(1); fs.setSuffix(" s"); fs.setValue(e.failsafe_ms / 1000.0)
+        fs.setToolTip("How long the board waits without hearing from this PC "
+                      "before it switches every relay OFF. Shorter is safer if "
+                      "the PC dies; longer rides through WiFi gaps. Needs the "
+                      "new firmware; old firmware is fixed at 1.5 s.")
+        fs.valueChanged.connect(self._failsafe_edited)
+        rates.addWidget(fs)
         rates.addStretch(1)
         cg.addLayout(rates, 8, 0, 1, 2)
         conn.setLayout(cg)
         root.addWidget(conn)
 
         root.addWidget(_hint(
-            "The firmware kills every relay after <b>1.5 s</b> without a packet, "
-            "so the heartbeat must stay well under that. If the app dies, the "
-            "board shuts the relays off on its own."))
+            "If the board hears nothing from this PC for the <b>relay "
+            "failsafe</b> time it switches every relay OFF on its own, so a "
+            "crashed PC cannot leave anything running. The heartbeat runs on "
+            "its own thread, so a busy screen cannot trip it. With the new "
+            "firmware every reboot or failsafe trip is reported here and on "
+            "the show screen, with its cause, and the relays are re-sent at "
+            "once; the old firmware is fixed at 1.5 s and reports nothing."))
+        self.health_label = QLabel("")
+        self.health_label.setTextFormat(Qt.TextFormat.RichText)
+        self.health_label.setWordWrap(True)
+        self.health_label.setStyleSheet("color:#9aa1ad; font-size:11px;")
+        root.addWidget(self.health_label)
 
         # ---------------- relays ----------------
         self.relay_manager = RelayManager(cfg, bank)
@@ -1751,6 +1710,10 @@ class EspTab(QWidget):
         self._esp_set("heartbeat_rate", value)
         self.link.apply_settings(self.cfg.esp)
 
+    def _failsafe_edited(self, seconds: float):
+        self._esp_set("failsafe_ms", int(round(seconds * 1000)))
+        self.link.apply_settings(self.cfg.esp)
+
     def _term_changed(self, index: int):
         self._esp_set("terminator", self.term_combo.itemData(index))
         self._check_terminator()
@@ -1841,6 +1804,26 @@ class EspTab(QWidget):
             f"listening :{s['local_port']}   sent {s['tx']}   received {s['rx']}"
             f"   ping {rtt}   {s['probe_cmd']} {s['probes_answered']}/{s['probes_sent']}"
             f" ({qual})   queue {s['queue']}   {age_txt}")
+        board = s.get("board") or {}
+        if not board:
+            self.health_label.setText(
+                "Board health: not reported \u2014 the board is running the old "
+                "firmware (or has not answered yet). Flash firmware/new to see "
+                "reboots and failsafe trips here.")
+            return
+        up = board.get("uptime_ms", 0) / 1000.0
+        up_txt = (f"{up / 3600:.1f} h" if up >= 3600 else
+                  f"{up / 60:.0f} min" if up >= 60 else f"{up:.0f} s")
+        bad = s["board_reboots"] or s["board_trips"]
+        colour = "#ffb04a" if bad else "#43d17c"
+        self.health_label.setText(
+            f"<b style='color:{colour}'>Board health</b> \u2014 up {up_txt}, "
+            f"last reset: {board.get('reset') or '?'}, failsafe "
+            f"{board.get('failsafe_ms', 0) / 1000:.1f} s, trips since boot "
+            f"{board.get('trips', 0)}, WiFi drops since boot "
+            f"{board.get('wifi_drops', 0)}. This session: "
+            f"{s['board_reboots']} reboot(s), {s['board_trips']} trip(s) "
+            f"seen, {self.bank.corrections} relay correction(s).")
 
     # ---------------------------------------------------------------- relays
     def _bind_toggled(self, on: bool):

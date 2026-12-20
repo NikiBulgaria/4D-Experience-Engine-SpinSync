@@ -29,6 +29,7 @@ from PyQt6.QtMultimedia import QAudioOutput, QMediaPlayer
 
 from rng import entropy
 from config import AppConfig, GameAnswer, GameQuestion, VideoScenario
+from wheel_physics import angle_to_index
 
 # PlayerState port
 S_IDLE = "Idle"
@@ -113,6 +114,7 @@ class GameEngine(QObject):
         self._seek_guard = 0.0
         self._preparing = False
         self._spin_rescued = False
+        self._respins = 0
         self._prepare_attempt = 0
         self._tried_paths: set = set()
         # The picture-less cue runs on a wall clock kept as an anchor: "at
@@ -375,6 +377,7 @@ class GameEngine(QObject):
                 return                   # a newer question got there first
             self._set_state(S_SPINNING)
             self._spin_rescued = False
+            self._respins = 0
             self.spin_requested.emit()
             self._arm_spin_watchdog()
         self._later(1.0, _spin)
@@ -401,8 +404,37 @@ class GameEngine(QObject):
         return pool
 
     def on_wheel_result(self, winner_index: int):
-        if self.state == S_SPINNING:
-            self._process_game_answer(winner_index)
+        if self.state != S_SPINNING:
+            return
+        if not (0 <= winner_index < len(self._current_answers)):
+            # The wheel could not say where it stopped. Never choose for it:
+            # spin it again, which is what anyone would do with a real wheel.
+            if self._respins < 2 and self._current_answers:
+                self._respins += 1
+                self.log.emit(f"The wheel gave no result \u2014 spinning it "
+                              f"again ({self._respins} of 2).")
+                self._spin_serial += 1
+                self.spin_requested.emit()
+                self._arm_spin_watchdog()
+                return
+        self._process_game_answer(winner_index)
+
+    def note_spin(self, report: dict):
+        """One log line per spin, so every answer can be traced back to the
+        physical spin that produced it."""
+        try:
+            how = ("stopped by its time limit" if report.get("forced")
+                   else ("rocked back and settled" if report.get("rocked_back")
+                         else "settled"))
+            self.log.emit(
+                f"[Wheel] {'clockwise' if report.get('clockwise') else 'anticlockwise'}"
+                f", {report.get('turns', 0.0):.1f} turns in "
+                f"{report.get('seconds', 0.0):.1f} s, "
+                f"{report.get('strikes', 0)} peg strikes, {how} at "
+                f"{report.get('angle', 0.0):.1f}\u00b0 \u2192 "
+                f"'{report.get('label', '?')}'")
+        except Exception:                                 # noqa: BLE001
+            pass
 
     def _process_game_answer(self, index: int):
         self._set_state(S_PROCESSING)
@@ -413,13 +445,17 @@ class GameEngine(QObject):
             return
 
         if index < 0 or index >= len(self._current_answers):
-            # The wheel could not give an answer (rescued, or no slices). Pick
-            # with the real weights so even a rescued spin is a fair one.
+            # Three spins in a row produced nothing — the wheel itself is
+            # broken. Last resort, so the show does not hang: a virtual wheel
+            # with the same slices stops at a random angle and the slice under
+            # the pointer wins, exactly as the real one would have.
             weights = [max(0.0, w) for _lbl, w in self._current_pieces]
-            index = entropy.weighted_index(weights) if any(weights) else 0
+            index = (angle_to_index(entropy.uniform(0.0, 360.0), weights)
+                     if any(weights) else 0)
             label = (self._current_pieces[index][0]
                      if 0 <= index < len(self._current_pieces) else "?")
-            self.log.emit(f"Rescued spin resolved to '{label}'.")
+            self.log.emit(f"The wheel failed three times \u2014 a virtual "
+                          f"spin landed on '{label}'.")
 
         # index straight into the answers this wheel was built from — labels
         # may repeat or be playlist-derived, so never match on text
@@ -618,8 +654,10 @@ class GameEngine(QObject):
 
         replacement = self._fallback_video()
         if replacement is not None:
-            self.log.emit(f"Giving up on '{name}' — switching to "
-                          f"'{replacement.wheel_label}' so the show continues.")
+            self.log.emit(f"[Video] '{name}' WILL NOT PLAY ({reason}) — "
+                          f"playing '{replacement.wheel_label}' instead so the "
+                          f"show continues. The wheel chose '{name}': fix or "
+                          f"re-pick its file on the EDITOR page.")
             self.current_video = replacement
             self._prepare_attempt = 0
             self._later(0.2, lambda: self._begin_prepare(replacement))
@@ -630,15 +668,23 @@ class GameEngine(QObject):
         self._begin_virtual_playback()
 
     def _fallback_video(self):
-        """The next playlist entry with a real file that we have not tried."""
+        """Another playlist entry with a real file that we have not tried.
+
+        Chosen at random among them. It used to be the FIRST working entry,
+        so a clip that would not open silently turned into "the first clip
+        plays every time", whatever the wheel had landed on — which looks
+        exactly like a wheel that is not random. The log says plainly which
+        clip failed and what played instead.
+        """
+        pool = []
         for candidate in self.cfg.playlist:
             if not candidate.path:
                 continue
             full = os.path.abspath(candidate.path)
             if full in self._tried_paths or not os.path.isfile(full):
                 continue
-            return candidate
-        return None
+            pool.append(candidate)
+        return entropy.choice(pool) if pool else None
 
     # ------------------------------------------------- picture-less fallback
     def _begin_virtual_playback(self):
@@ -975,8 +1021,7 @@ class GameEngine(QObject):
         ceiling, so they cannot disagree.
         """
         ws = self.cfg.wheel
-        longest = max(float(getattr(ws, "spin_time_limit", 14.0)),
-                      float(getattr(ws, "draw_max_time", 9.0)))
+        longest = float(getattr(ws, "spin_time_limit", 35.0))
         # The wheel holds still for settle_hold before it announces, and that
         # hold (up to 5 s) used to be missing here -- with a long hold the
         # watchdog fired while the wheel was sitting on its answer.
@@ -988,8 +1033,7 @@ class GameEngine(QObject):
             if (ep != self._epoch or self.state != S_SPINNING
                     or serial != self._spin_serial):
                 return
-            self.log.emit("The wheel never reported a result \u2014 choosing "
-                          "one so the show continues.")
+            self.log.emit("The wheel never reported a result.")
             self._spin_rescued = True
             self.on_wheel_result(-1)
 

@@ -29,20 +29,25 @@ dropped. Three independent guarantees now:
     not produced a result by the deadline — so even a stopped or starved frame
     timer cannot hang the show.
 
-Two outcome models, both fed from the OS cryptographic pool:
-
-  physics  The rigid body is integrated to a standstill and whatever sits under
-           the pointer wins.
-  draw     The winner is drawn first from the exact chance weights, then the
-           wheel follows a physically shaped path onto it (push, coast-down
-           under friction and air drag, and sometimes a rock back off the last
-           peg) — see wheel_physics.DrawMotion.
+ONE OUTCOME MODEL: WHERE IT STOPS
+=================================
+The wheel is shoved (push drawn from the OS cryptographic pool), the rigid body
+is integrated to a standstill, and whatever slice sits under the pointer wins.
+Nothing chooses a winner first and steers the wheel to it — there is no code
+path that does that any more. The chance numbers only set how wide each slice
+is painted, so a wider slice wins more often for exactly the reason it would
+on a real wheel: more of the circle is that colour.
 
 WHAT MAKES IT LOOK AND SOUND REAL
 =================================
-  * Frames are driven by a PRECISE timer. Windows' default coarse timers snap
-    to its 15.6 ms tick, so a "16 ms" timer alternated between 15.6 and 31.2 ms
-    and the wheel visibly judddered — a stutter the eye reads as stepping.
+  * Frames are driven by a PRECISE timer and measured with
+    time.perf_counter(). Windows' coarse timers snap to its 15.6 ms tick, and
+    before Python 3.13 time.monotonic() on Windows has that same 15.6 ms
+    resolution, so frames measured with it read as 0, 15.6 or 31.2 ms long
+    and the wheel juddered.
+  * The pegs are drawn exactly where the solver has them and the flapper at
+    the solver's angle, so when it stops the flapper is visibly resting in
+    the gap it really stopped in.
   * Motion blur. A camera or an eye integrates over time; a fast wheel smears.
     Several sub-frame samples of the face are averaged, spanning the motion
     since the last frame, so speed reads as speed instead of as a strobe.
@@ -73,13 +78,13 @@ import wheel_audio
 import wheel_physics as wp
 from config import WheelSettings
 from rng import entropy
-from wheel_physics import angle_to_index, index_to_angle, slice_bounds
+from wheel_physics import angle_to_index, peg_angles, slice_bounds
 
 FLASH_SECONDS = 2.2
 FRAME_MS = 16
 IDLE_FRAME_MS = 110          # attract-mode bulbs, cheap
 BULBS = 24
-GEOM = 1.17                  # radius budget: face 1.0, rim, bulbs, flapper pin
+GEOM = 1.21                  # radius budget: face 1.0, rim, bulbs, flapper pin
 
 
 def _wrap180(d: float) -> float:
@@ -89,6 +94,11 @@ def _wrap180(d: float) -> float:
 class WheelWidget(QWidget):
     spin_ended = pyqtSignal(int)                 # onSpinEnd(winnerIndex)
     spin_started = pyqtSignal()
+    # Emitted just before spin_ended with how the spin went: where it stopped,
+    # how far and how long it turned, peg strikes, whether it rocked back.
+    # The show logs it, so every result can be traced to a physical spin.
+    spin_report = pyqtSignal(dict)
+    problem = pyqtSignal(str)                    # something went wrong, said once
 
     def __init__(self, settings: WheelSettings, parent=None):
         super().__init__(parent)
@@ -98,10 +108,12 @@ class WheelWidget(QWidget):
         self._bounds: List[Tuple[float, float]] = []
         self._pending_pieces = None
 
-        self.sim = wp.new_sim()
+        # One machine for the life of the widget, like a real wheel: each spin
+        # starts exactly where the last one came to rest.
+        self.sim = wp.new_sim(entropy.uniform(0.0, 360.0))
+        self.sim.angle = entropy.uniform(0.0, 360.0)
         self.sim.hits = []           # the click track (see wheel_physics)
-        self._phase = "idle"        # idle | physics | draw | resting
-        self._mode_last = "physics"
+        self._phase = "idle"        # idle | physics | resting
         self._token = 0             # bumped on every spin; stale results ignored
         self._reported = True       # has THIS spin already emitted its result?
         self._rest_left = 0.0       # seconds still to hold before announcing
@@ -110,19 +122,11 @@ class WheelWidget(QWidget):
         self._face_key = None
         self._layers: dict = {}     # static frame / lighting pixmaps
         self._spin_weights: List[float] = []
-        self._motion: Optional[wp.DrawMotion] = None
-        self._draw_winner = 0
-        self._draw_elapsed = 0.0
-        self._draw_prev = 0.0       # unwrapped angle last frame (draw mode)
-        self._draw_phase = 0.0      # peg phase used by the draw-mode clicks
-        self._draw_slot = 0
-        self._draw_spacing = 7.5
-        self._flap_angle = 0.0      # degrees, the flapper in draw mode
-        self._flick_amp = 0.0
-        self._flick_t = 1.0
+        self._spin_start_angle = 0.0
+        self._forced = False        # the deadline, not the physics, ended it
         self._winner_flash: Optional[int] = None
         self._flash_t = 0.0
-        self._last_t = time.monotonic()
+        self._last_t = time.perf_counter()
         self._prev_angle = self.sim.angle
         self._frame_delta = 0.0     # degrees moved since the previous frame
         self._chase = 0.0           # marquee position, in bulbs
@@ -263,12 +267,11 @@ class WheelWidget(QWidget):
         self._winner_flash = None
         self._spin_weights = self.weights()
 
-        if getattr(self.ws, "outcome_mode", "physics") == "draw":
-            self._begin_draw()
-        else:
-            self._begin_physics()
+        self._spin_start_angle = self.sim.angle
+        self._forced = False
+        self._begin_physics()
 
-        self._last_t = time.monotonic()
+        self._last_t = time.perf_counter()
         self._prev_angle = self.sim.angle
         self._frame_delta = 0.0
         if not self._timer.isActive():
@@ -285,66 +288,26 @@ class WheelWidget(QWidget):
         """Drop whatever is in flight without reporting it."""
         self._deadline.stop()
         self.sim.force_settle()
-        self._motion = None
         self._phase = "idle"
         self._rest_left = 0.0
         self._reported = True
 
     def _begin_physics(self):
-        self.sim.launch(self.ws)
+        try:
+            self.sim.launch(self.ws)
+        except Exception as ex:                          # noqa: BLE001
+            # The physics engine itself failed (a broken install, an API it
+            # does not speak). The show must still get a real spin, so carry on
+            # with the built-in integrator from the same resting angle.
+            angle = self.sim.angle
+            self.problem.emit(
+                f"[Wheel] The physics engine failed ({type(ex).__name__}: "
+                f"{ex}) — switching to the built-in integrator.")
+            self.sim = wp._AnalyticSim(entropy.uniform(0.0, 360.0))
+            self.sim.angle = angle
+            self.sim.hits = []
+            self.sim.launch(self.ws)
         self._phase = "physics"
-        self._mode_last = "physics"
-
-    def _begin_draw(self):
-        ws = self.ws
-        winner = entropy.weighted_index(self._spin_weights)
-        # Land somewhere inside the slice rather than dead centre, so the wheel
-        # does not visibly park on the identical spot every time it picks the
-        # same answer -- which is exactly how someone spots a pre-drawn result.
-        inset = entropy.uniform(0.18, 0.82)
-        final = index_to_angle(winner, self._spin_weights, inset)
-        turns = entropy.randint(int(getattr(ws, "draw_min_turns", 3)),
-                                int(getattr(ws, "draw_max_turns", 7)))
-        start = self.sim.angle % 360.0
-        lo = float(getattr(ws, "draw_min_time", 4.0))
-        hi = float(getattr(ws, "draw_max_time", 9.0))
-        duration = max(0.8, min(self.spin_time_limit - 0.5,
-                                entropy.uniform(min(lo, hi), max(lo, hi))))
-        # A real wheel is shoved either way.
-        direction = 1 if entropy.random() < 0.5 else -1
-        if direction > 0:
-            travel = (final - start) % 360.0 + 360.0 * max(1, turns)
-        else:
-            travel = -((start - final) % 360.0 + 360.0 * max(1, turns))
-
-        # Sometimes it climbs one more peg, fails, and rolls back. The overshoot
-        # never reaches the slice edge, so the slice under the pointer at rest
-        # is still the one that was drawn.
-        bounds = slice_bounds(self._spin_weights)
-        lo_b, hi_b = bounds[winner] if 0 <= winner < len(bounds) else (0.0, 360.0)
-        target = lo_b + (hi_b - lo_b) * max(0.02, min(0.98, inset))
-        # Clockwise wheel motion moves the pointer towards the slice's low edge.
-        room = (target - lo_b) if direction > 0 else (hi_b - target)
-        pegs, peg_phase = self._peg_geometry()
-        spacing = 360.0 / pegs
-        overshoot = 0.0
-        if entropy.random() < 0.6:
-            overshoot = min(spacing * entropy.uniform(0.25, 0.6), room * 0.55)
-        push = entropy.uniform(float(getattr(ws, "min_spin_time", 0.35)),
-                               float(getattr(ws, "max_spin_time", 0.8)))
-
-        self._motion = wp.DrawMotion(start, travel, duration, push,
-                                     max(0.0, overshoot), entropy)
-        self._draw_winner = winner
-        self._draw_elapsed = 0.0
-        self._draw_prev = start
-        self._draw_phase = peg_phase
-        self._draw_spacing = spacing
-        self._draw_slot = math.floor((start + peg_phase) / spacing)
-        self.sim.force_settle()
-        self.sim.angle = start
-        self._phase = "draw"
-        self._mode_last = "draw"
 
     def reset_spin_state(self):
         """External interruption. Never leaves the wheel reporting 'spinning'."""
@@ -360,7 +323,7 @@ class WheelWidget(QWidget):
         self._flash_t = 0.0
         # Without this the clock could still hold a timestamp from the previous
         # spin and the flash would burn through its whole animation in one frame.
-        self._last_t = time.monotonic()
+        self._last_t = time.perf_counter()
         if not self._timer.isActive():
             self._timer.start()
 
@@ -374,7 +337,7 @@ class WheelWidget(QWidget):
         fixed substeps, so a spin takes the same time and follows the same kind
         of path whether the window has focus or not.
         """
-        now = time.monotonic()
+        now = time.perf_counter()
         dt = now - self._last_t
         self._last_t = now
         if dt <= 0.0:
@@ -386,8 +349,6 @@ class WheelWidget(QWidget):
             self._play_hits()
             if settled:
                 self._begin_rest(self._winner_at_rest())
-        elif self._phase == "draw":
-            self._advance_draw(dt)
         elif self._phase == "resting":
             self._rest_left -= dt
             if self._rest_left <= 0.0:
@@ -396,12 +357,9 @@ class WheelWidget(QWidget):
         # how far the face moved this frame: motion blur and the marquee
         delta = _wrap180(self.sim.angle - self._prev_angle)
         self._prev_angle = self.sim.angle
-        self._frame_delta = delta if self._phase in ("physics", "draw") else 0.0
+        self._frame_delta = delta if self._phase == "physics" else 0.0
         bulb_step = 360.0 / BULBS
         self._chase += min(abs(delta) / bulb_step, 14.0 * dt)
-
-        if self._flick_t < 1.0:
-            self._flick_t += dt
 
         if self._winner_flash is not None:
             self._flash_t += dt
@@ -437,48 +395,9 @@ class WheelWidget(QWidget):
         hits.clear()
         wheel_audio.strike(strongest)
 
-    def _advance_draw(self, dt: float):
-        motion = self._motion
-        if motion is None:
-            self._begin_rest(self._draw_winner)
-            return
-        self._draw_elapsed += dt
-        angle = motion.angle_at(self._draw_elapsed)
-        moved = angle - self._draw_prev
-        self._draw_prev = angle
-        self.sim.angle = angle % 360.0
-
-        # pegs passing the flapper: a click, and a flick of the arm
-        spacing = self._draw_spacing
-        slot = math.floor((angle + self._draw_phase) / spacing)
-        speed_deg = abs(moved) / max(1e-4, dt)
-        if slot != self._draw_slot:
-            self._draw_slot = slot
-            if speed_deg > 2.0:
-                wheel_audio.strike(speed_deg * wp._DEG * wp.PEG_RING * 0.6)
-                self._flick_amp = math.copysign(
-                    min(34.0, 9.0 + 0.035 * speed_deg), moved)
-                self._flick_t = 0.0
-        # The approaching peg leans on the arm before it slips past.
-        frac = ((angle + self._draw_phase) / spacing) % 1.0
-        ahead = frac if moved >= 0 else 1.0 - frac
-        lean = max(0.0, (ahead - 0.70) / 0.30) * 20.0
-        lean = math.copysign(lean, moved) if speed_deg > 1.0 else 0.0
-        t = self._flick_t
-        spring = (self._flick_amp * math.exp(-t / 0.055)
-                  * math.cos(2.0 * math.pi * t / 0.10)) if t < 1.0 else 0.0
-        self._flap_angle = lean + spring
-
-        if motion.finished(self._draw_elapsed):
-            self.sim.angle = motion.angle_at(motion.main_time
-                                             + motion.rock_time + 1.0) % 360.0
-            self._flap_angle = 0.0
-            self._begin_rest(self._draw_winner)
-
     def _begin_rest(self, winner: int):
         """The wheel has stopped. Let it sit there for a moment first."""
         self.sim.force_settle()
-        self._motion = None
         self._pending_winner = winner
         self._rest_left = self.settle_hold
         self._phase = "resting"
@@ -491,13 +410,11 @@ class WheelWidget(QWidget):
             return
         if self._phase == "resting":
             winner = self._pending_winner
-        elif self._phase == "draw":
-            # park it where it was always going to stop
-            if self._motion is not None:
-                m = self._motion
-                self.sim.angle = m.angle_at(m.main_time + m.rock_time + 1.0) % 360.0
-            winner = self._draw_winner
         else:
+            # Stop it where it is and read what is under the pointer — the
+            # same rule as a normal stop, just sooner.
+            self._forced = True
+            self.sim.force_settle()
             winner = self._winner_at_rest()
         self.sim.force_settle()
         self._finish(winner)
@@ -507,13 +424,13 @@ class WheelWidget(QWidget):
         """Report exactly once, then stand down."""
         self._deadline.stop()
         self._phase = "idle"
-        self._motion = None
         self.sim.force_settle()
         if self._reported:
             return
         self._reported = True
         if winner >= 0:
             self.flash_winner(winner)
+        self._emit_report(winner)
         # Read the result off the geometry it was spun on BEFORE applying any
         # rebuild that arrived mid-spin. The old version only emitted inside
         # that branch when the winner was valid, so a held rebuild plus a
@@ -533,13 +450,32 @@ class WheelWidget(QWidget):
             return -1
         return angle_to_index(self.sim.angle, weights)
 
+    def _emit_report(self, winner: int):
+        sim = self.sim
+        travel = getattr(sim, "revolutions", 0.0)
+        self.spin_report.emit({
+            "winner": winner,
+            "label": (self.pieces[winner][0]
+                      if 0 <= winner < len(self.pieces) else ""),
+            "angle": float(sim.angle),
+            "start_angle": float(self._spin_start_angle),
+            "turns": float(travel),
+            "seconds": float(getattr(sim, "elapsed", 0.0)),
+            "strikes": int(getattr(sim, "strikes", 0)),
+            "rocked_back": bool(getattr(sim, "rocked_back", False)),
+            "clockwise": bool(getattr(getattr(sim, "profile", None),
+                                      "direction", 1) > 0),
+            "forced": bool(self._forced or getattr(sim, "blew_up", False)),
+            "backend": getattr(sim, "backend", "?"),
+        })
+
     def _peg_geometry(self) -> Tuple[int, float]:
-        """(count, phase) of the pegs as drawn and as solved. Draw mode clicks
-        on the same pegs the face shows, so sound and picture agree."""
-        profile = getattr(self.sim, "profile", None)
-        count = int(getattr(profile, "peg_count", 0)
+        """(count, phase) of the peg ring exactly as the solver has it right
+        now — the ring is moved once per spin, mid-spin, and the drawing
+        follows it."""
+        count = int(getattr(self.sim, "peg_count", 0)
                     or getattr(self.ws, "peg_count", 48) or 48)
-        phase = float(getattr(profile, "peg_phase", 0.0) or 0.0)
+        phase = float(getattr(self.sim, "peg_phase", 0.0) or 0.0)
         return max(4, count), phase
 
     # ------------------------------------------------------------ geometry
@@ -624,7 +560,7 @@ class WheelWidget(QWidget):
         """Angular offsets (degrees, trailing) of the sub-frame samples."""
         delta = self._frame_delta
         if (not getattr(self.ws, "motion_blur", True)
-                or self._phase not in ("physics", "draw") or abs(delta) < 2.0):
+                or self._phase != "physics" or abs(delta) < 2.0):
             return [0.0]
         # a 234-degree film shutter, capped so a frame stalled by the OS does
         # not smear the face into a disc
@@ -711,7 +647,7 @@ class WheelWidget(QWidget):
         if self._winner_flash is not None:
             on = int(self._flash_t * 6.0) % 2
             return [1.0 if (i % 2) == on else 0.25 for i in range(n)]
-        if self._phase in ("physics", "draw", "resting"):
+        if self._phase in ("physics", "resting"):
             head = self._chase
             out = []
             for i in range(n):
@@ -821,13 +757,13 @@ class WheelWidget(QWidget):
 
     def _draw_pegs(self, p: QPainter, r: float, count: int, phase: float):
         """The pegs the solver is actually using, where it is actually using
-        them — including the per-spin phase offset, so what is on screen is
-        what is being solved."""
+        them. `peg_angles` does the frame conversion (the solver is
+        counter-clockwise from +x, the face clockwise from the top)."""
         ring = r * wp.PEG_RING_FRAC
         peg_r = max(1.2, r * wp.PEG_RADIUS_FRAC)
         p.setPen(Qt.PenStyle.NoPen)
-        for i in range(count):
-            a = math.radians(360.0 * i / count + phase - 90.0)
+        for gamma in peg_angles(count, phase):
+            a = math.radians(gamma - 90.0)
             x = math.cos(a) * ring
             y = math.sin(a) * ring
             p.setBrush(QColor(0, 0, 0, 90))
@@ -841,8 +777,6 @@ class WheelWidget(QWidget):
             p.drawEllipse(QPointF(x, y), peg_r, peg_r)
 
     def _flapper_angle(self) -> float:
-        if self._mode_last == "draw":
-            return self._flap_angle
         return getattr(self.sim, "flapper_angle", 0.0)
 
     def _draw_flapper(self, p: QPainter, cx: float, cy: float, r: float):

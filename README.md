@@ -46,28 +46,69 @@ dead stream.
 | Part | What it is |
 |---|---|
 | **wheel** | 1.50 m across, 20 kg, so I = ½MR² = **5.6 kg·m²**, on a `PivotJoint` |
+| **bearing** | dry (Coulomb) friction, solved by Chipmunk as a torque-limited motor: it slows the wheel and holds it once stopped — but only as hard as a real bearing could |
 | **pegs** | 48 steel pins, 14 mm, on a 0.70 m ring, turning with the wheel |
-| **flapper** | a 30 g leather tongue 0.22 m long, hanging on the pegs **under gravity**, on a light return spring with a travel limit |
-| **torque** | every substep the app sets one number: `τ = τ_hand − c_v·ω − c_q·ω|ω| − τ_bearing·sign(ω) + noise` |
+| **flapper** | a 30 g leather tongue 0.21 m long whose tip reaches ~2 cm in among the pegs, hanging **under gravity** on a light, well-damped return spring with a travel limit |
+| **torque** | every substep the app sets one number: `τ = τ_hand − c_v·ω − c_q·ω|ω| + noise` (the bearing's friction is solved by the engine) |
 
 Chipmunk integrates it, resolves the collisions and the joints, and hands back an angle. **Where it lands is not computed, chosen, drawn or nudged anywhere** — it is where the machine ended up.
 
+### 🎯 Nothing picks the winner
+
+There is **one** way a result is produced: the wheel is shoved, it turns until it
+stops, and the slice under the pointer wins. The old *Draw* mode — pick a
+winner from the chances first, then animate the wheel onto it — has been
+**removed**, along with every other code path that chose an answer:
+
+* The **chance** numbers on the Game Flow page only decide **how wide each
+  slice is painted**. 0 % means the answer is not on the wheel at all. A slice
+  that is twice as wide wins twice as often for exactly the reason it would on
+  a real wheel: twice as much of the circle is that colour.
+* If the wheel ever fails to report (it never should), the show **spins it
+  again** instead of choosing for it.
+* There is no "repeatable" random mode any more; every push comes from the OS
+  cryptographic pool.
+* The machine persists between spins like a real one: each spin starts exactly
+  where the last one stopped.
+* **Every spin is logged** with what physically happened, so any answer can be
+  traced to the spin that produced it:
+  `[Wheel] clockwise, 5.1 turns in 11.2 s, 292 peg strikes, rocked back and settled at 217.6° → 'Horror Clip 1'`
+
+**About streaks.** Real randomness repeats more than people expect. With two
+equal options the same one comes up **four times in a row in one of every
+eight** runs of four spins; a slice set to 50 % (like *1 Round*) wins half of
+all spins. Measured on this wheel, the chance that a spin lands on the same
+answer as the one before is exactly what the slice sizes predict (for 50/50:
+0.49–0.50; for 50/35/15: 0.38–0.40 against 0.395 expected) and the
+spin-to-spin correlation is **−0.006**, i.e. none. If one particular clip keeps
+*playing* regardless of what the wheel shows, check the log for
+`WILL NOT PLAY`: that is a video file that fails to open, not the wheel.
+
 ### What a spin actually looks like
 
-Measured: **~12 seconds, 5 revolutions, ~290 peg strikes.** It decelerates the way a heavy thing with a good bearing does, and the last few seconds are the interesting part:
+Measured: **~12 seconds, ~6 revolutions, ~330 peg strikes.** It decelerates the way a heavy thing with a good bearing does, and the last few seconds are the interesting part:
 
 ```
-t= 1.0s   1.31 rev/s   fast, ticking rapidly
-t= 3.0s   0.84 rev/s   the ticks become countable
-t= 5.0s   0.47 rev/s
-t= 7.0s   0.17 rev/s   the last revolution takes several seconds
-t= 8.5s   0.00 rev/s   it fails to climb a peg...
-t= 9.5s  -0.05 rev/s   ...and rocks BACK against the flapper
-t=10.7s  +0.02 rev/s   forward again, smaller
-t=11.6s   stopped      settled
+t= 1.0s   0.81 rev/s   peak, ticking rapidly
+t= 3.0s   0.55 rev/s   the ticks become countable
+t= 5.0s   0.33 rev/s
+t= 7.0s   0.15 rev/s   the last revolution takes several seconds
+t= 9.0s   0.00 rev/s   it fails to climb a peg...
+t=10.0s  -0.04 rev/s   ...and the flapper rolls it BACK
+t=11.2s   stopped      settled in the gap between two pegs
 ```
 
-That rock-back is not scripted. It is a damped oscillation against the flapper spring, and it falls out of the solver.
+That rock-back is not scripted. The flapper's spring pushes on the last peg it
+could not clear, the bearing's friction can only resist so much, and the wheel
+rolls back until the flapper hangs in a gap. It never stops balanced on top of a
+peg with the flapper bent sideways — the earlier model could, because its
+friction stopped the wheel outright below a threshold, which looked as if
+something had reached in and stopped it.
+
+**What you see is what is solved.** The pegs are drawn exactly where the solver
+has them and the flapper at the solver's angle. The earlier renderer mirrored
+the peg ring, so the drawn pegs were up to half a spacing off and the flapper
+appeared to rest in mid-air between them.
 
 ### What a spin sounds like
 
@@ -106,12 +147,11 @@ It launched at up to **7.8 revolutions a second** and was over in four. At that 
 
 The winner used to go out the instant the solver settled, so the next question appeared while the wheel still looked like it was coming to rest — which reads as the answer having been decided in advance. The wheel now sits visibly still for a configurable beat (**Hold Before Result**, default 0.7 s) before anything is announced: it stops, the slice lights up, then the show moves on.
 
-* **Genuinely chaotic** — not "varied". Every strike amplifies any difference in the release, so the result is not predictable even in principle. Measured below.
-* **Everything is drawn per spin** from the OS cryptographic pool: direction, inertia, push torque and duration, bearing drag, air drag, dry friction, flapper stiffness, peg phase.
+* **Unpredictable.** Every push is drawn fresh from the OS cryptographic pool — direction, speed, how long the hand stays on, inertia, bearing drag, air drag, dry friction, flapper stiffness — which alone spreads the stop over several whole turns; bearing noise during the spin moves it a further ~40° on average. Measured below.
 * **Bounded, always.** A closing brake ramps in and a hard settle backstops it, so a spin can never outlive the configured **Spin Time Limit** — which is also what the show's watchdog is sized from.
-* **Two Outcome Models:** *Physics* (whatever the pointer lands on wins) or *Draw* (winner drawn first with exact odds, then animated to).
-* **Self-testing.** A **RUN SELF TEST** button on the Wheel page runs the real solver thousands of times off the UI thread and reports uniformity, per-slice hit rates and chaos.
-* **Graceful fallback.** If pymunk is not installed the app still runs on a built-in integrator, and the Wheel page says so rather than pretending they are equivalent.
+* **Self-testing.** A **RUN SELF TEST** button on the Wheel page runs the real solver thousands of times off the UI thread and reports uniformity, per-slice hit rates and how much is decided after the push.
+* **Works with pymunk 6 and 7.** Their collision APIs differ; the old build crashed on pymunk 6 the moment a spin started.
+* **Graceful fallback.** If pymunk is not installed, or ever throws, the app carries on with a built-in integrator from the same resting angle, and the Wheel page says which one is active.
 
 ### 🎬 Advanced Trigger Tester (`test_panel.py`)
 A robust video playback and hardware testing environment (ported from `AdvancedVideoControls.cs`):
@@ -245,12 +285,63 @@ Plain-text UDP on port **4222**, identical to Uduino so the Unity project keeps 
 
 ```
 SetRelay 26 1<CR><LF>     relay pin + state (1 = ON, firmware drives the pin LOW)
-Heartbeat<CR><LF>         keep-alive; firmware kills all relays after 1.5 s of silence
-Ping<CR><LF>              zero-allocation liveness check (new firmware)
+Heartbeat<CR><LF>         keep-alive, every 0.5 s from its own thread
+Ping<CR><LF>              status probe (new firmware) — see below
+Failsafe 4000<CR><LF>     relays OFF after this many ms of silence (new firmware)
 AllOff<CR><LF>            emergency stop (new firmware)
 identity<CR><LF>          handshake; board answers "uduinoIdentity <name>"
 connected<CR><LF>         sets Uduino::init = true, as Unity does on discovery
 ```
+
+The new firmware answers `Ping` with its health and the real state of every
+relay pin:
+
+```
+uduinoPing b=3fa91c07 up=5123456 rst=BROWNOUT fs=2 wd=1 to=4000 rl=38:1,39:0,6:1
+           boot id    uptime ms  reset reason  trips wifi drops failsafe  pin:state
+```
+
+Older app builds only look for the word `uduinoPing`, so the extra fields are
+invisible to them, and Unity never sends `Ping`.
+
+### 🔌 Relays that switched off by themselves
+
+**Symptom:** during a show a relay drops out and comes back a moment later,
+while the app keeps showing it ON and nothing says it was ever off — even after
+moving the relays to other pins.
+
+**Cause:** the board's failsafe. It switches every relay OFF when it stops
+hearing from the PC, which is right if the PC dies. But its window was
+**1.5 s**, it only counted `Heartbeat`/`SetRelay`, the ESP32's WiFi power save
+held packets back between beacons (an iPhone hotspot makes gaps like that
+routine), and the heartbeat was a Qt timer on the GUI thread, so anything that
+held the screen for a second — opening a video, a sound-device switch, a big
+repaint — silenced it. The board then turned everything off, the app never
+knew, and the relays only came back when the slow refresh happened to re-send
+them. A pin change could not help, because nothing was wrong with any pin.
+
+**Fix, in three places:**
+
+* **Firmware** — WiFi power save off; the failsafe is **4 s** by default and
+  **any** packet counts; the app sets its own value with `Failsafe <ms>`
+  (**⚡ ESP → Relay failsafe**, 1–30 s). Every trip, every WiFi drop and every
+  reboot is counted and reported with the reset reason, and right after a trip
+  the board tells the app on its own the moment the link is back.
+* **App** — the heartbeat runs on its **own thread**, so a busy screen cannot
+  stop it (it is withheld only if the GUI is frozen for 3 s, so a truly hung
+  app still lets the board switch the relays off). A reboot or a trip shows a
+  toast on the show screen and a plain-language log line with the cause
+  (brownout, crash, watchdog, power loss, network gap), and **every relay is
+  re-sent at once**. The real pin states in each `Ping` reply are compared with
+  what the show wants, and any relay that disagrees is corrected within about a
+  second and logged.
+* **Wiring** — if the log says **BROWNOUT**, the board's supply is dipping when
+  the relays or the load switch: give the relay board its own 5 V supply, join
+  the grounds, and put 470 µF or more across the relay supply.
+
+The **⚡ ESP** page shows a *Board health* line: uptime, last reset reason,
+failsafe trips and WiFi drops since boot, and this session's reboots, trips and
+relay corrections.
 
 ### Connection states
 The link is not just "connected or not". Five states, each with its own colour and button:
@@ -289,8 +380,17 @@ The app shows a red warning if a reserved pin is selected, and the new firmware 
 ### A short command could panic the parser
 `OnSetRelay` called `charToInt(uduino.next())` twice with no null check. Any truncated datagram makes `next()` return `NULL` and the dereference is an instant `LoadProhibited` panic. Both arguments are validated now.
 
+### Relays switched off mid-show without the app knowing
+See **🔌 Relays that switched off by themselves** above: a 1.5 s failsafe fed only by `Heartbeat`, WiFi power save, and a heartbeat on the GUI thread. Fixed in the firmware (4 s, any packet counts, power save off, every trip/reboot reported) and in the app (heartbeat thread, immediate re-sync, pin-state reconciliation).
+
+### Replies were never read
+The receive thread stripped each datagram's `\r\n`, and the line reassembler only completes a line on a line ending — so every reply except `identity` (special-cased) sat in the buffer and was never parsed. Datagrams now keep their line endings.
+
+### Commands without a carriage return
+Uduino only runs a command on `\r`, so a datagram ending in `\n` (or nothing) sat in the buffer and corrupted the next command. One datagram is one command, so the firmware now terminates an unterminated datagram itself.
+
 ### One packet per loop
-`parsePacket()` was called once per `update()`, so the board consumed at most one datagram per `loop()` — while the OLED refresh blocked that loop ~90 ms in every 250 ms. Roughly a third of the time the board was deaf, and the small lwIP queue discarded the overflow. Simulated over ten minutes, ~4 % of probes are lost on a *healthy* link; a four-second watchdog turned that into eight false disconnects per ten minutes. The new firmware drains every queued packet, only redraws the OLED when the text changes, and the app tolerates 15 s of silence before reporting a problem.
+`parsePacket()` was called once per `update()`, so the board consumed at most one datagram per `loop()` — while the OLED refresh blocked that loop ~90 ms in every 250 ms. Roughly a third of the time the board was deaf, and the small lwIP queue discarded the overflow. Simulated over ten minutes, ~4 % of probes are lost on a *healthy* link; a four-second watchdog turned that into eight false disconnects per ten minutes. The new firmware drains every queued packet, only redraws the OLED when the text changes and bounds every I2C transfer to 20 ms, so a display disturbed by relay noise cannot stall the network loop.
 
 ### ⚠️ The brownout trick does not work on the S3
 An earlier revision of this firmware called `WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG, 0)` to disable the brownout detector. That is a classic **ESP32** trick; on the **ESP32-S3** it misconfigures the detector instead, which fires immediately and produces an endless
@@ -299,7 +399,7 @@ An earlier revision of this firmware called `WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_R
 rst:0x3 (RTC_SW_SYS_RST) ... E BOD: Brownout detector was triggered
 ```
 
-boot loop. **It has been removed.** If you see genuine brownouts when relays switch, fix the power rather than the detector: give the relay board its own supply, share grounds, and add a bulk capacitor (470 µF+) across the relay module's supply. `LOW_LATENCY_WIFI` is left **off** by default for the same reason — it lowers UDP latency but raises average current.
+boot loop. **It has been removed.** If you see genuine brownouts when relays switch, fix the power rather than the detector: give the relay board its own supply, share grounds, and add a bulk capacitor (470 µF+) across the relay module's supply. The new firmware reports a brownout reset by name (`rst=BROWNOUT`), on the OLED and in the app, so you know when this is the problem. WiFi power save is now **off** (`WIFI_POWER_SAVE false`): it saved a few mA but held packets back long enough to trip the relay failsafe.
 
 ---
 
@@ -307,7 +407,7 @@ boot loop. **It has been removed.** If you see genuine brownouts when relays swi
 
 ### Upgrading from an older settings.json
 
-The physics numbers changed units, not just values — a "speed" of 1600 meant nothing in particular under the old model and means four and a half turns a second under this one. Rescaling would be guesswork, so on first load the **physics block is reset to the new physical defaults** and everything you actually chose — colours, odds, outcome model, draw timings, trims, triggers, relays — is kept untouched. A `physics_version` marker means it happens exactly once.
+The physics numbers changed units, not just values — a "speed" of 1600 meant nothing in particular under the old model and means four and a half turns a second under this one. Rescaling would be guesswork, so on first load the **physics block is reset to the new physical defaults** and everything you actually chose — colours, odds, trims, triggers, relays — is kept untouched. The keys of the removed *Draw* mode (`outcome_mode`, `draw_*`) and the removed repeatable RNG (`entropy: "fast"`) are ignored and dropped on the next save. A `physics_version` marker means it happens exactly once.
 
 ### Where the entropy comes from
 
@@ -325,51 +425,37 @@ What was left was a smooth closed-form curve of two numbers. Nudge one by a mill
 
 ### Measured on the shipping defaults
 
-Pooled over **577 spins** of the real solver, on a 50/35/15/5/60/20 wheel:
+900 spins of the real solver for each test, on a 50/35/15/5/60/20 wheel:
 
 | | Result |
 |---|---|
-| Landing angle, 36 sectors | χ² = 33.5, df 35, **p = 0.54** → uniform |
-| Per-slice hit rate vs configured weights | χ² = 5.40, df 5, **p = 0.37** → uniform |
-| Spin-to-spin correlation | **+0.0012** — the last result tells you nothing about the next |
-| Peg strikes per spin | ~290 |
-| Spin duration | median 11.9 s, p99 16.2 s, max 17.4 s (hard limit 35 s) |
-| Frames advancing >25° | **0** |
+| Landing angle, 36 sectors | χ² = 39.2, df 35, **p = 0.29** → uniform |
+| Per-slice hit rate vs slice size | χ² = 5.93, df 5, **p = 0.31** → each slice wins in proportion to its width |
+| Spin-to-spin correlation | **−0.006** — where the last one stopped tells you nothing about the next |
+| Same answer as the previous spin | exactly the rate the slice sizes predict (50/50 → 0.49–0.50) |
+| Peg strikes per spin | ~330 |
+| Spin duration | mean 12.3 s, max 18.2 s (hard limit 35 s) |
+| Flapper at rest | in or near a gap (median 2° off vertical) |
 | Solver failures | 0 |
 
 Press **RUN SELF TEST** on the **◎ WHEEL** page to reproduce all of it on your own machine with your own settings.
 
-### Is it chaotic, or just noisy?
+### How much is decided after the push?
 
-Both, and the self test reports each separately:
+The self test re-runs the identical wheel and push with a fresh draw of bearing
+noise: it stops **~40°** away on average (90° would mean completely unrelated).
+On top of that every push is new — speed ±220 deg/s, push time, direction,
+friction — which on its own spreads the stop over several whole turns. That is
+what the spin-to-spin correlation above measures.
 
-* **Chaotic.** Release the identical machine — same pegs, same friction, same bearing noise — with its launch speed changed by **one part in a million million**, and the landing point moves several degrees. That is an amplification of roughly ten billion times, and it is what the ~470 peg collisions per spin are for.
-* **Noisy.** Re-run the identical machine with a fresh draw of bearing noise and the landing point moves **~60–70°**. Two completely unrelated angles average 90°, so most of the outcome is still being decided *after* the wheel is let go.
+Earlier versions of this README claimed the solver amplifies a change of one
+part in a million million into several degrees. Measured honestly, that is not
+true of this wheel (the peg gaps absorb tiny differences), and it does not need
+to be: the push itself is drawn fresh from the OS cryptographic pool every spin.
 
-An observer would need the exact launch conditions to twelve decimal places *and* the 256-bit noise seed. Neither is knowable.
+### Why the peg ring is moved mid-spin
 
-### Why the peg ring is re-phased every spin
-
-A flapper strong enough to hold the wheel quantises the resting angle to the gaps between pegs. On a real wheel, where the pegs are bolted in fixed positions relative to the artwork, that quantisation lands on the same slices every time and quietly distorts the odds — it is why casinos align pegs to slice boundaries. The peg phase here is re-rolled per spin, so the gaps fall in a different place relative to the slices each time and the resting angle stays uniform over the whole circle. Evenly spaced identical pegs rotated by a random offset look exactly the same, and the renderer applies the same offset, so what is on screen is what is being solved.
-
-### The two outcome models on the **◎ WHEEL** page
-* **Physics** — the rigid body is integrated to a standstill; whatever is under the pointer wins. Verified uniform above.
-* **Draw** — winner drawn with the exact weights first, then animated onto it. Use it when the odds must be exactly the configured percentages to the last decimal.
-
-The draw animation used to be a quintic ease-out: full speed at the very first
-frame (a wheel that teleports to speed) and a mathematically smooth tail no real
-wheel has. It is now **physically shaped** (`wheel_physics.DrawMotion`): a hand
-push that accelerates the wheel from rest, then a coast-down integrated from
-`dω/dt = −(dry + viscous·ω + air·ω²) / I` with this spin's own randomly drawn
-losses — air drag dominates at speed, dry friction in the crawl — and in about
-three spins out of five a climb over one more peg that fails and **rocks back**
-(`x(τ) = o·e^(−ζωₙτ)·(cos ω_dτ + (ζωₙ/ω_d)·sin ω_dτ)`), joined without a jump in
-position or speed. The path is integrated once in real units and then stretched
-to start where the wheel is, take the drawn duration and finish on the drawn
-angle **exactly** (verified to 0.0° over 300 random paths). The overshoot never
-reaches the slice edge, so the slice under the pointer at rest is always the one
-that was drawn. Draw mode also spins either way, clicks on every peg it passes
-and flicks the flapper, just like physics mode.
+A flapper strong enough to hold the wheel quantises the resting angle to the gaps between pegs. On a real wheel, where the pegs are bolted in fixed positions relative to the artwork, that quantisation lands on the same slice edges every time and quietly distorts the odds — a thin slice can be favoured or starved depending on where its edges fall among the pegs. So once per spin, while the wheel is turning at full speed and the flapper is touching nothing, the whole ring moves to a new random phase. At two turns a second under motion blur a shift of a few degrees in a ring of identical, evenly spaced pins is invisible, and the move is only made when no peg of the old or the new ring is near the arm, so it never nudges anything. The renderer follows the solver's ring exactly.
 
 ---
 
@@ -414,6 +500,11 @@ the complete relay state is **re-asserted on a slow rotation** (one relay every
 heartbeat). `SetRelay` is idempotent, so repeating it costs nothing. If the
 link drops, the record of what the board knows is cleared, so reconnecting
 re-states everything.
+
+With the new firmware the app no longer has to assume: every `Ping` reply
+(once a second) carries the real state of each relay pin, and a relay that
+disagrees with the show is corrected at the highest priority and logged
+(`Relay 1 (GPIO 38) was OFF on the board but should be ON — corrected`).
 
 Simulated over 3000 runs of "press ON, leave it for two minutes" at 4 % loss:
 

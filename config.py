@@ -322,20 +322,12 @@ class WheelSettings:
     settle_hold: float = 0.7       # 0..1
     show_pegs: bool = True              # drawing only; the physics always has them
     text_padding: float = 0.62          # label radius as a fraction of wheel radius
-    # Outcome model:
-    #   "physics" -> the slice under the pointer when the wheel stops wins
-    #                (organic, tiny geometric bias, exactly like Unity)
-    #   "draw"    -> the winner is drawn first from the OS cryptographic RNG
-    #                using the exact weights, then the wheel is animated so it
-    #                lands on it. Mathematically exact odds, unpredictable.
-    outcome_mode: str = "physics"       # physics | draw
-    entropy: str = "system"             # system (os.urandom CSPRNG) | fast
-    # "draw" mode spin duration window. Matched to how long the physics wheel
-    # now takes, so switching outcome model does not change the show's pacing.
-    draw_min_time: float = 8.0
-    draw_max_time: float = 14.0
-    draw_min_turns: int = 3
-    draw_max_turns: int = 7
+    # There is one outcome model: the slice under the pointer when the wheel
+    # stops wins. The old "draw" model (pick a winner from the weights, then
+    # animate the wheel onto it) is gone; its keys in an old settings.json are
+    # ignored and dropped on the next save. Chance weights only set how wide
+    # each slice is painted.
+    entropy: str = "system"             # always the os.urandom CSPRNG
     # ---- look & sound ---------------------------------------------------
     # The flapper clicks on every peg it strikes, at a loudness set by how hard
     # it was struck — synthesised, and routed to the current playback device.
@@ -366,10 +358,7 @@ class WheelSettings:
             "settle_hold": self.settle_hold,
             "show_pegs": bool(self.show_pegs),
             "text_padding": self.text_padding,
-            "outcome_mode": self.outcome_mode, "entropy": self.entropy,
-            "draw_min_time": self.draw_min_time, "draw_max_time": self.draw_max_time,
-            "draw_min_turns": self.draw_min_turns,
-            "draw_max_turns": self.draw_max_turns,
+            "entropy": self.entropy,
             "tick_sound": bool(self.tick_sound),
             "tick_volume": round(float(self.tick_volume), 3),
             "motion_blur": bool(self.motion_blur),
@@ -396,8 +385,7 @@ class WheelSettings:
         # half turns a second now, which is fast enough to strobe on screen
         # rather than look like rotation. Rescaling them would be guesswork, so
         # the physics block is reset to the new defaults and everything the user
-        # actually chose -- colours, odds, outcome model, draw timings -- is
-        # kept untouched.
+        # actually chose -- colours, odds, trims, triggers -- is kept untouched.
         try:
             version = int(d.get("physics_version", 1))
         except (TypeError, ValueError):
@@ -420,20 +408,10 @@ class WheelSettings:
         w.text_padding = num("text_padding", 0.2, 0.95, 0.62)
         w.show_pegs = bool(d.get("show_pegs", True))
 
-        w.outcome_mode = str(d.get("outcome_mode", "physics"))
-        if w.outcome_mode not in ("physics", "draw"):
-            w.outcome_mode = "physics"
-        w.entropy = str(d.get("entropy", "system"))
-        if w.entropy not in ("system", "fast"):
-            w.entropy = "system"
-        if version >= 2:
-            w.draw_min_time = num("draw_min_time", 0.5, 90.0, 8.0)
-            w.draw_max_time = num("draw_max_time", 0.5, 90.0, 14.0)
-        try:
-            w.draw_min_turns = max(1, min(40, int(d.get("draw_min_turns", 3))))
-            w.draw_max_turns = max(1, min(60, int(d.get("draw_max_turns", 7))))
-        except (TypeError, ValueError):
-            w.draw_min_turns, w.draw_max_turns = 3, 7
+        # Always the OS cryptographic pool. The old "fast" (repeatable) choice
+        # is no longer offered; a settings file that still asks for it is
+        # quietly brought back to "system".
+        w.entropy = "system"
         w.tick_sound = bool(d.get("tick_sound", True))
         w.tick_volume = num("tick_volume", 0.0, 1.0, 0.7)
         w.motion_blur = bool(d.get("motion_blur", True))
@@ -447,7 +425,11 @@ class WheelSettings:
 class EspSettings:
     ip: str = "192.168.1.50"
     port: int = 4222                    # ESP32S3_Source_Code_Wifi.ino: udpPort
-    heartbeat_rate: float = 0.5         # EspHeartbeat.SendRate (ESP safety timeout = 1.5 s)
+    heartbeat_rate: float = 0.5         # EspHeartbeat.SendRate, sent from its own thread
+    # The board switches every relay OFF after this long without hearing from
+    # the PC. Sent to the board on connect ("Failsafe <ms>", new firmware);
+    # older firmware keeps its fixed 1.5 s.
+    failsafe_ms: int = 4000
     send_delay: float = 0.05            # TrafficManager.SendDelay
     auto_connect: bool = True
     identity_probe: bool = True         # send Uduino "identity" pings, listen for replies
@@ -475,8 +457,11 @@ class EspSettings:
     # even on a perfectly healthy link. Treat silence as a fault only after a
     # long, deliberate window, and never on a single missed probe.
     reply_timeout: float = 4.0          # legacy key, kept for old config files
-    probe_interval: float = 2.5         # seconds between identity probes
-    link_tolerance: float = 15.0        # silence before dropping to SEARCHING
+    # The probe ("Ping") now brings back the board's health and the real state
+    # of every relay pin, so it is asked often: a relay the board has dropped
+    # is noticed and corrected within about a second.
+    probe_interval: float = 1.0         # seconds between status probes
+    link_tolerance: float = 6.0         # silence before showing RECONNECTING
     sticky_link: bool = True            # ignore brief gaps once connected
     auto_detect_protocol: bool = True   # probe CRLF/LF/none on connect
 
@@ -484,6 +469,7 @@ class EspSettings:
         return {
             "ip": self.ip, "port": self.port,
             "heartbeat_rate": self.heartbeat_rate, "send_delay": self.send_delay,
+            "failsafe_ms": int(self.failsafe_ms),
             "auto_connect": self.auto_connect, "identity_probe": self.identity_probe,
             "relays": [r.to_dict() for r in self.relays],
             "test_sequence": [t.to_dict() for t in self.test_sequence],
@@ -502,9 +488,10 @@ class EspSettings:
         e = EspSettings()
         e.ip = str(d.get("ip", e.ip)).strip() or e.ip
         e.port = _num(d, "port", e.port, 1, 65535, int)
-        # The firmware drops every relay after 1.5 s of silence, so a
+        # Old firmware drops every relay after 1.5 s of silence, so a
         # heartbeat slower than ~1 s is a show that blacks out on its own.
         e.heartbeat_rate = _num(d, "heartbeat_rate", e.heartbeat_rate, 0.1, 1.2)
+        e.failsafe_ms = _num(d, "failsafe_ms", e.failsafe_ms, 1000, 30000, int)
         e.send_delay = _num(d, "send_delay", e.send_delay, 0.005, 0.5)
         e.auto_connect = bool(d.get("auto_connect", e.auto_connect))
         e.identity_probe = bool(d.get("identity_probe", e.identity_probe))
@@ -545,9 +532,8 @@ class EspSettings:
         e.local_port = _num(d, "local_port", e.port, 0, 65535, int)
         e.bind_local_port = bool(d.get("bind_local_port", True))
         e.reply_timeout = _num(d, "reply_timeout", 4.0, 0.5, 120.0)
-        e.probe_interval = _num(d, "probe_interval", 2.5, 0.5, 30.0)
-        # old files carry the 4 s window that caused the flapping
-        e.link_tolerance = _num(d, "link_tolerance", 15.0, 2.0, 120.0)
+        e.probe_interval = _num(d, "probe_interval", 1.0, 0.5, 30.0)
+        e.link_tolerance = _num(d, "link_tolerance", 6.0, 2.0, 120.0)
         e.sticky_link = bool(d.get("sticky_link", True))
         e.auto_detect_protocol = bool(d.get("auto_detect_protocol", True))
         return e

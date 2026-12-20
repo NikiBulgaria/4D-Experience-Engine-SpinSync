@@ -22,9 +22,21 @@ firmware/
 | Reads every queued packet per loop | ❌ | ✅ |
 | OLED stops blocking the loop | ❌ | ✅ |
 | `AllOff` emergency stop | ❌ | ✅ |
+| Relay failsafe 4 s, settable from the app, fed by **any** packet | ❌ (1.5 s) | ✅ |
+| WiFi power save off (no packets held back) | ❌ | ✅ |
+| Reports reboots with the reset reason (e.g. BROWNOUT), failsafe trips, WiFi drops | ❌ | ✅ |
+| Reports the real state of every relay pin, so the app can correct it | ❌ | ✅ |
+| Relays driven OFF the instant it powers up, glitch-free | ❌ | ✅ |
+| Runs a command even if it arrives without a carriage return | ❌ | ✅ |
 
 Both speak the same protocol, so **either one works with both applications**.
-Use `new/`; keep `old/` as your fallback.
+Use `new/`; keep `old/` as your fallback. `new/` was test-compiled for
+**ESP32S3 Dev Module** on the esp32 core **3.3.5** (16 MB, OPI PSRAM).
+
+> If relays ever switch off by themselves mid-show and come back a moment
+> later, you are on the old firmware's 1.5 s failsafe. Flash `new/`: it rides
+> through WiFi gaps, and when something does happen the app tells you exactly
+> what (network gap, brownout, crash, power loss) instead of staying silent.
 
 ---
 
@@ -117,6 +129,23 @@ After uploading, the OLED shows the board's IP. That address goes into
 SpinSync's **⚡ ESP** page and into Uduino Manager's **WiFi Options** list on the
 Unity side.
 
+## 8️⃣ Tell it which pins your relays are on
+
+Also at the top of the sketch:
+
+```cpp
+const int BOOT_RELAY_PINS[] = {38, 39, 6};
+```
+
+These pins are driven OFF the moment the board powers up, before WiFi, so an
+active-low relay module cannot click on while the board boots. Make it match
+the pins on SpinSync's **⚡ ESP** page. Two more settings live there:
+
+| Setting | Default | What it does |
+|---|---|---|
+| `FAILSAFE_DEFAULT_MS` | `4000` | Relays OFF after this long without hearing from the PC. SpinSync overrides it on connect (**⚡ ESP → Relay failsafe**). |
+| `WIFI_POWER_SAVE` | `false` | Keep it off. Power save holds packets back between WiFi beacons, long enough to trip the failsafe. |
+
 ---
 
 ## 🔧 Wiring the relays
@@ -144,6 +173,8 @@ one.
 
 ### Power
 Relay coils dip the supply when they switch, and that dip can reset the board.
+The new firmware names the cause of every reset: if SpinSync's log (or the
+OLED's last line, or the Serial Monitor) says **BROWNOUT**, this is it.
 Give the relay module its **own supply**, tie the grounds together, and put a
 **470 µF or larger** capacitor across the relay board's supply. Do not try to
 disable the brownout detector on an S3 — the classic
@@ -175,3 +206,17 @@ produces a permanent `E BOD: Brownout detector was triggered` boot loop.
 | Boots but prints garbage | Serial Monitor baud must be **115200**. |
 | Boot loop right after flashing | Check **PSRAM = OPI PSRAM** and **Flash Size = 16MB**. |
 | `Uduino.h: No such file` | Step 5 — press *Update Uduino's Arduino library* in Unity. |
+
+## 🆘 Relays switch off by themselves
+
+| What SpinSync's log says | Meaning | Fix |
+|---|---|---|
+| `The board switched every relay OFF: it heard nothing from this PC for 4.0 s (packets lost on the network)` | WiFi gap longer than the failsafe | Move the hotspot/router closer, use 2.4 GHz with a fixed channel, or raise **Relay failsafe** on the ESP page |
+| `… because its WiFi dropped` | The board lost the WiFi network | As above; check the hotspot is not going to sleep |
+| `The ESP32 restarted — its supply voltage dipped (brownout)` | Power dips when relays switch | Separate 5 V supply for the relay board, common ground, 470 µF+ capacitor |
+| `The ESP32 restarted — the firmware crashed` / `a watchdog reset` | Firmware fault | Note what was happening and report it, with the Serial Monitor output |
+| `The ESP32 restarted — it lost power completely` | USB cable, port or supply | Use a short, good cable and a powered port or supply |
+| `Relay 1 (GPIO 38) was OFF on the board but should be ON — corrected` | A command was lost; already fixed | Nothing, unless it repeats constantly |
+
+Nothing in the log but relays still drop? Then the board is not running the new
+firmware — the **⚡ ESP** page's *Board health* line says so.

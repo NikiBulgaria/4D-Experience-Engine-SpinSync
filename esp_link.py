@@ -28,6 +28,30 @@ Two more details from that firmware worth knowing:
     command once the line terminates. That is why `terminator` now defaults to
     CRLF: without it commands are buffered forever and the relays never move.
 ====================================================================
+
+=== WHY RELAYS DROPPED OUT AND CAME BACK ===========================
+The board switches every relay OFF when it stops hearing from the PC — the
+right thing if the PC dies. Three things made that fire during healthy shows:
+
+  * Its window was 1.5 s, and over WiFi (an iPhone hotspot above all) a gap
+    that long is routine; the ESP32's WiFi power save made it worse by holding
+    packets back between beacons.
+  * The heartbeat was a Qt timer on the GUI thread, so anything that held the
+    GUI for a second — opening a video, a device switch, a big repaint —
+    silenced the heartbeat.
+  * Nothing told the app it had happened. The board turned the relays off, the
+    app kept showing them ON, and they only came back when the slow
+    round-robin refresh happened to re-send them.
+
+Now: the heartbeat runs on its own thread (and stops only if the GUI has been
+frozen for GUI_STALL_LIMIT seconds, so a truly hung app still lets the board
+kill the relays); the firmware's window is 4 s (`failsafe_ms`) and any packet
+counts; and every "Ping" reply carries the board's boot id, reset reason,
+failsafe-trip and WiFi-drop counters and the real state of every relay pin.
+A reboot or a trip is reported in plain words, on screen and in the log, with
+its cause, and every relay is re-sent at once. A pin whose real state differs
+from what the show wants is corrected within a probe interval.
+====================================================================
 """
 
 from __future__ import annotations
@@ -87,6 +111,30 @@ def button_label(state: str) -> str:
     return "DISCONNECT"
 
 _PROBE_SEARCH = 1.0              # identity probe interval while searching
+# The heartbeat thread keeps going through GUI stalls up to this long. Past it
+# the app is treated as hung and the heartbeat stops, so the board's own
+# failsafe switches the relays off — a frozen show must not hold a motor on.
+GUI_STALL_LIMIT = 3.0
+
+# What each reset reason means for someone standing next to the rig.
+_RESET_TEXT = {
+    "BROWNOUT": ("its supply voltage dipped (brownout) \u2014 almost always "
+                 "the relay coils or the load switching on the same supply. "
+                 "Give the relay board its own 5 V supply, join the grounds "
+                 "and put 470 \u00b5F or more across the relay supply"),
+    "PANIC": "the firmware crashed",
+    "TASK_WDT": "a watchdog reset \u2014 the firmware stopped responding",
+    "INT_WDT": "a watchdog reset \u2014 the firmware stopped responding",
+    "WDT": "a watchdog reset \u2014 the firmware stopped responding",
+    "POWERON": ("it lost power completely \u2014 check the USB cable, the "
+                "port and the supply"),
+    "EXT": "its reset (EN) pin was pulled \u2014 the button, or noise on it",
+    "SW": "a software restart",
+}
+
+
+def reset_text(reason: str) -> str:
+    return _RESET_TEXT.get(reason, f"reset reason {reason or 'unknown'}")
 
 # Uduino.cpp sets term='\r' and drops every non-printable char, so a command is
 # dispatched by the CARRIAGE RETURN alone. "\n" or "" can never execute anything,
@@ -117,6 +165,13 @@ class EspLink(QObject):
     board_identity = pyqtSignal(str)         # name from "uduinoIdentity X"
     board_found = pyqtSignal(str, str)       # ip, name (broadcast scan)
     stats_changed = pyqtSignal(dict)
+    # Parsed "uduinoPing b=.. up=.. rst=.. fs=.. wd=.. to=.. rl=.." line from
+    # the new firmware: boot, uptime_ms, reset, trips, wifi_drops,
+    # failsafe_ms and pins {gpio: on}.
+    board_status = pyqtSignal(dict)
+    # Something happened on the board that the operator should know about:
+    # kind is "reboot", "failsafe" or "wifi"; text says what and why.
+    board_event = pyqtSignal(str, str)
     log = pyqtSignal(str)
 
     def __init__(self, cfg: EspSettings, parent=None):
@@ -147,6 +202,9 @@ class EspLink(QObject):
         self._last_socket_refresh = 0.0
         self._probe_cmd = PROBE_IDENTITY
         self._ping_misses = 0
+        # Has this board ever answered "Ping"? Only a board that never has is
+        # allowed to fall back to the identity probe (see _tick).
+        self._ping_supported = False
         self._rx_accum = ""
 
         # protocol auto-detection
@@ -158,8 +216,21 @@ class EspLink(QObject):
         self._tick_timer.setInterval(10)
         self._tick_timer.timeout.connect(self._tick)
 
-        self._hb_timer = QTimer(self)
-        self._hb_timer.timeout.connect(self._heartbeat)
+        # heartbeat thread (see "WHY RELAYS DROPPED OUT" above)
+        self._gui_beat = time.monotonic()
+        self._hb_thread: Optional[threading.Thread] = None
+        self._hb_stop = threading.Event()
+        self.hb_sent = 0
+        self.hb_withheld = 0
+
+        # what the board last told us about itself
+        self.board: dict = {}
+        self._board_ip = ""
+        self._board_boot = ""
+        self._board_trips = 0
+        self._board_wifi = 0
+        self.board_reboots = 0
+        self.board_trips_seen = 0
 
     # ------------------------------------------------------------- properties
     @property
@@ -268,14 +339,17 @@ class EspLink(QObject):
         self._probe_open = False
         self._probe_cmd = PROBE_IDENTITY
         self._ping_misses = 0
+        self._ping_supported = False
         self._rx_accum = ""
         self._last_socket_refresh = time.monotonic()
         self._set_state(STATE_TRUSTED if not self.cfg.identity_probe
                         else STATE_CONNECTING)
 
         self._start_rx(sock)
+        self._gui_beat = time.monotonic()
         self._tick_timer.start()
         self.apply_settings(self.cfg)
+        self._start_heartbeat()
 
         self.log.emit(f"UDP up: local :{self._bound_port} -> "
                       f"{self.cfg.ip}:{self.cfg.port}  "
@@ -292,7 +366,7 @@ class EspLink(QObject):
         self._enabled = False
         self._detecting = False
         self._tick_timer.stop()
-        self._hb_timer.stop()
+        self._stop_heartbeat()
         sock, self._sock = self._sock, None
         if sock is not None:
             try:
@@ -305,11 +379,54 @@ class EspLink(QObject):
         self._set_state(STATE_OFFLINE)
 
     def apply_settings(self, cfg: EspSettings):
+        """The heartbeat thread reads cfg.heartbeat_rate on every beat, so a
+        new rate applies from the next one."""
         self.cfg = cfg
-        interval = max(50, int(cfg.heartbeat_rate * 1000))
-        self._hb_timer.setInterval(interval)
-        if self._enabled and not self._hb_timer.isActive():
-            self._hb_timer.start()
+        if self._enabled and self._state in (STATE_CONNECTED, STATE_TRUSTED):
+            self._send_failsafe()
+
+    # ------------------------------------------------------------- heartbeat
+    def _start_heartbeat(self):
+        self._stop_heartbeat()
+        stop = threading.Event()
+        self._hb_stop = stop
+        self._hb_thread = threading.Thread(target=self._heartbeat_loop,
+                                           args=(stop,), daemon=True,
+                                           name="esp-heartbeat")
+        self._hb_thread.start()
+
+    def _stop_heartbeat(self):
+        self._hb_stop.set()
+        self._hb_thread = None
+
+    def _heartbeat_loop(self, stop: threading.Event):
+        """Off the GUI thread on purpose: a busy or briefly blocked GUI must
+        not silence the board. Sends straight to the socket (sendto is safe to
+        call from two threads) and emits no Qt signals."""
+        warned = False
+        while True:
+            interval = max(0.05, min(1.2, float(self.cfg.heartbeat_rate)))
+            if stop.wait(interval):
+                return
+            if not self._enabled or self._sock is None:
+                continue
+            if time.monotonic() - self._gui_beat > GUI_STALL_LIMIT:
+                # The GUI is hung. Let the board's failsafe do its job.
+                self.hb_withheld += 1
+                if not warned:
+                    warned = True
+                    print(f"[ESP] The app has not responded for "
+                          f"{GUI_STALL_LIMIT:.0f} s \u2014 heartbeat withheld so "
+                          f"the board switches the relays off.")
+                continue
+            warned = False
+            if self._send_raw("Heartbeat", quiet=True):
+                self.hb_sent += 1
+
+    def _send_failsafe(self):
+        ms = int(max(1000, min(30000, int(getattr(self.cfg, "failsafe_ms",
+                                                   4000)))))
+        self._send_raw(f"Failsafe{self.cfg.arg_delimiter}{ms}")
 
     def _term_name(self) -> str:
         return {"\r\n": "CRLF", "\n": "LF", "": "none"}.get(self.cfg.terminator,
@@ -338,15 +455,12 @@ class EspLink(QObject):
     def _sort_queue(self):
         self._queue.sort(key=lambda c: (-c.priority, c.stamp))
 
-    def _heartbeat(self):
-        if self._enabled:
-            self.request_command("Heartbeat", PRIORITY_CRITICAL)
-
     def _tick(self):
+        now = time.monotonic()
+        self._gui_beat = now                 # proof of life for the heartbeat
         if not self._enabled:
             return
         self._drain_inbox()
-        now = time.monotonic()
 
         if self._detecting:
             self._detect_step(now)
@@ -375,8 +489,13 @@ class EspLink(QObject):
                 if self._probe_open:                 # previous one went unanswered
                     if self._probe_cmd == PROBE_PING:
                         self._ping_misses += 1
-                        if self._ping_misses >= 3:
-                            # board has no Ping command (stock firmware)
+                        # Only a board that has NEVER answered Ping lacks the
+                        # command (stock firmware). A board that has is just on
+                        # a bad patch of WiFi. Falling back on it used to be
+                        # permanent, and every identity probe leaks 32 bytes on
+                        # the board -- one probe a second after one hiccup ran
+                        # it out of memory within hours, and it rebooted.
+                        if self._ping_misses >= 3 and not self._ping_supported:
                             self._probe_cmd = PROBE_IDENTITY
                             self._ping_misses = 0
                             self.log.emit("No answer to Ping — falling back to "
@@ -418,7 +537,7 @@ class EspLink(QObject):
         `max_packets` defaults to "all of them". It used to default to 8, which
         was fine for the two relays this started life with and quietly dropped
         the OFF command for relays 9 and up on exit, leaving real hardware
-        energised until the board's own 1.5 s heartbeat timeout noticed.
+        energised until the board's own failsafe noticed.
         """
         if max_packets <= 0:
             max_packets = len(self._queue) + 1
@@ -436,7 +555,7 @@ class EspLink(QObject):
 
     # ------------------------------------------------------------- socket I/O
     def _send_raw(self, text: str, addr: Optional[Tuple[str, int]] = None,
-                  terminator: Optional[str] = None) -> bool:
+                  terminator: Optional[str] = None, quiet: bool = False) -> bool:
         sock = self._sock
         if sock is None:
             return False
@@ -447,7 +566,8 @@ class EspLink(QObject):
             self.tx_count += 1
             return True
         except OSError as ex:
-            self.log.emit(f"Send failed: {ex}")
+            if not quiet:
+                self.log.emit(f"Send failed: {ex}")
             return False
 
     def _rx_loop(self, sock: socket.socket):
@@ -460,16 +580,21 @@ class EspLink(QObject):
                 return
             if not data:
                 continue
-            text = data.decode("utf-8", errors="replace").strip()
+            # NOT stripped: the line endings are what the reassembly in
+            # _drain_inbox splits on. Stripping them here meant no reply ever
+            # completed a line, so everything but "identity" (special-cased)
+            # was silently ignored.
+            raw = data.decode("utf-8", errors="replace")
             with self._inbox_lock:
                 if len(self._inbox) < 4096:      # a flood must not eat all RAM
-                    self._inbox.append((text, addr[0]))
+                    self._inbox.append((raw, addr[0]))
 
     def _drain_inbox(self):
         with self._inbox_lock:
             items, self._inbox = self._inbox, []
-        for text, ip in items:
-            if not text:
+        for raw, ip in items:
+            text = raw.strip()
+            if not raw:
                 continue
             self.rx_count += 1
             self._last_reply = time.monotonic()
@@ -481,12 +606,16 @@ class EspLink(QObject):
             if self._probe_sent_at > 0:
                 self.rtt_ms = (self._last_reply - self._probe_sent_at) * 1000.0
                 self._probe_sent_at = 0.0
-            self.packet_received.emit(text, ip)
+            if text:
+                self.packet_received.emit(text, ip)
 
             # A board running the stock Uduino_Wifi before the "connected"
             # handshake sends ONE DATAGRAM PER CHARACTER, so replies have to be
-            # reassembled before they mean anything.
-            self._rx_accum = (self._rx_accum + text)[-512:]
+            # reassembled before they mean anything. Anything longer than one
+            # character is a whole line even if it arrived without an ending.
+            if len(raw) > 1 and not raw.endswith(("\n", "\r")):
+                raw += "\n"
+            self._rx_accum = (self._rx_accum + raw)[-512:]
             merged = self._rx_accum.replace("\r", "\n")
             chunks = merged.split("\n")
             self._rx_accum = chunks[-1]
@@ -502,7 +631,9 @@ class EspLink(QObject):
                     if len(parts) > 1:
                         name = parts[-1]
                 elif low.startswith("uduinoping"):
-                    pass
+                    self._ping_supported = True
+                    self._probe_cmd = PROBE_PING
+                    self._parse_status(line)
                 elif not name and len(line) < 40:
                     name = line
             if name and name != self._identity_name:
@@ -534,9 +665,10 @@ class EspLink(QObject):
             # transmission instead of one datagram per character.
             self._send_raw("connected")
             # keep-alive now costs the board nothing: Ping answers from a
-            # static string, identity malloc()s 32 bytes it never frees
+            # stack buffer, identity malloc()s 32 bytes it never frees
             self._probe_cmd = PROBE_PING
             self._ping_misses = 0
+            self._send_failsafe()
             self.on_ready.emit()
 
     def reconnect(self):
@@ -550,6 +682,101 @@ class EspLink(QObject):
         self._set_state(STATE_TRUSTED if not self.cfg.identity_probe
                         else STATE_CONNECTING)
         self.log.emit("Retrying the connection\u2026")
+
+    # ------------------------------------------------------------- board health
+    def _parse_status(self, line: str):
+        """Read the new firmware's status line. Old firmware answers a bare
+        "uduinoPing", which carries nothing to read."""
+        fields = {}
+        for token in line.split()[1:]:
+            if "=" in token:
+                key, value = token.split("=", 1)
+                fields[key.strip().lower()] = value.strip()
+        if "b" not in fields:
+            return
+
+        def num(key, default=0):
+            try:
+                return int(fields.get(key, default))
+            except (TypeError, ValueError):
+                return default
+
+        pins = {}
+        for item in fields.get("rl", "").split(","):
+            if ":" in item:
+                pin, state = item.split(":", 1)
+                try:
+                    pins[int(pin)] = state.strip() == "1"
+                except ValueError:
+                    pass
+        status = {
+            "boot": fields.get("b", ""),
+            "uptime_ms": num("up"),
+            "reset": fields.get("rst", "").upper(),
+            "trips": num("fs"),
+            "wifi_drops": num("wd"),
+            "failsafe_ms": num("to"),
+            "pins": pins,
+            "at": time.monotonic(),
+        }
+        self.board = status
+        self._judge_status(status)
+        self.board_status.emit(status)
+        if (status["failsafe_ms"]
+                and status["failsafe_ms"] != int(self.cfg.failsafe_ms)):
+            self._send_failsafe()
+
+    def _judge_status(self, st: dict):
+        """Compare with the previous status and say what happened, if
+        anything, in words the person at the rig can act on."""
+        if self._board_ip != self.cfg.ip:
+            # a different board (or the first one): nothing to compare with
+            self._board_ip = self.cfg.ip
+            self._board_boot = ""
+        boot = st["boot"]
+        if not self._board_boot:
+            self._board_boot = boot
+            self._board_trips = st["trips"]
+            self._board_wifi = st["wifi_drops"]
+            if (st["reset"] not in ("POWERON", "SW", "EXT", "")
+                    and st["uptime_ms"] < 120000):
+                text = (f"The ESP32 started {st['uptime_ms'] / 1000:.0f} s ago "
+                        f"after a reset: {reset_text(st['reset'])}.")
+                self.log.emit(f"[ESP] {text}")
+                self.board_event.emit("reboot", text)
+            return
+
+        if boot != self._board_boot:
+            self.board_reboots += 1
+            self._board_boot = boot
+            self._board_trips = st["trips"]
+            self._board_wifi = st["wifi_drops"]
+            text = (f"The ESP32 restarted \u2014 {reset_text(st['reset'])}. "
+                    f"Its relays were off while it rebooted; all of them are "
+                    f"being re-sent now.")
+            self.log.emit(f"[ESP] {text}")
+            self.board_event.emit("reboot", text)
+            return
+
+        if st["trips"] > self._board_trips:
+            self.board_trips_seen += st["trips"] - self._board_trips
+            wifi = st["wifi_drops"] > self._board_wifi
+            window = (st["failsafe_ms"] or int(self.cfg.failsafe_ms)) / 1000.0
+            text = (f"The board switched every relay OFF: it heard nothing from "
+                    f"this PC for {window:.1f} s"
+                    + (" because its WiFi dropped" if wifi else
+                       " (packets lost on the network)")
+                    + f". Failsafe trip #{st['trips']}. All relays are being "
+                    f"re-sent now.")
+            self.log.emit(f"[ESP] {text}")
+            self.board_event.emit("failsafe", text)
+        elif st["wifi_drops"] > self._board_wifi:
+            text = (f"The board's WiFi dropped and reconnected (drop "
+                    f"#{st['wifi_drops']}); the relays held.")
+            self.log.emit(f"[ESP] {text}")
+            self.board_event.emit("wifi", text)
+        self._board_trips = st["trips"]
+        self._board_wifi = st["wifi_drops"]
 
     # ------------------------------------------------------------- discovery
     def scan_for_board(self):
@@ -627,6 +854,11 @@ class EspLink(QObject):
             "probe_cmd": self._probe_cmd,
             "quality": (100.0 * self.probes_answered / self.probes_sent
                         if self.probes_sent else -1.0),
+            "heartbeats": self.hb_sent,
+            "heartbeats_withheld": self.hb_withheld,
+            "board": dict(self.board),
+            "board_reboots": self.board_reboots,
+            "board_trips": self.board_trips_seen,
         }
 
 
@@ -674,6 +906,10 @@ class RelayBank(QObject):
         self._confirm_at: dict = {}
         self._next_refresh = 0.0
         self._refresh_index = 0
+        # When each relay was last queued, so a status reply that crossed a
+        # fresh command in flight is not mistaken for a dropped relay.
+        self._last_tx: dict = {}
+        self.corrections = 0
 
         self.sequence_running = False
         self._seq_pos = 0.0
@@ -691,6 +927,8 @@ class RelayBank(QObject):
 
         link.on_ready.connect(self.force_sync)
         link.state_changed.connect(self._on_link_state)
+        link.board_event.connect(self._on_board_event)
+        link.board_status.connect(self._on_board_status)
 
     # ------------------------------------------------------------- relay list
     def sync_relay_list(self):
@@ -766,16 +1004,17 @@ class RelayBank(QObject):
     def _transmit(self, relay_id: str, priority: int = PRIORITY_HIGH):
         pin = self._pin(relay_id)
         if pin >= 0:
+            self._last_tx[relay_id] = time.monotonic()
             self.link.request_command(
                 "SetRelay", priority, pin,
                 1 if self.states.get(relay_id) else 0)
 
-    def _push(self):
+    def _push(self, priority: int = PRIORITY_HIGH):
         changed = False
         for rid, value in self.states.items():
             if self._sent.get(rid) != value:
                 self._sent[rid] = value
-                self._transmit(rid)
+                self._transmit(rid, priority)
                 # queue a couple of confirmations in case that packet is lost
                 self._confirm_left[rid] = self.confirm_repeats
                 self._confirm_at[rid] = time.monotonic() + self.confirm_spacing
@@ -844,11 +1083,43 @@ class RelayBank(QObject):
         self.link.request_command("AllOff", PRIORITY_CRITICAL)
         self._push()
 
-    def force_sync(self):
+    def force_sync(self, priority: int = PRIORITY_HIGH):
         """Forget what we believe the board knows and state it all again."""
         self._sent.clear()
         self._next_refresh = 0.0
-        self._push()
+        self._push(priority)
+
+    def _on_board_event(self, kind: str, _text: str):
+        # The board rebooted or its failsafe switched everything off: what we
+        # believe it holds is wrong. Say it all again, ahead of anything else.
+        if kind in ("reboot", "failsafe"):
+            self.force_sync(PRIORITY_CRITICAL)
+
+    def _on_board_status(self, status: dict):
+        """The board reported the real state of its relay pins. Anything that
+        differs from what the show wants — and is not explained by a command
+        still in flight — is corrected now and logged."""
+        pins = status.get("pins") or {}
+        now = time.monotonic()
+        for relay in self.cfg.relays:
+            rid = relay.id
+            if rid not in self.states:
+                continue
+            want = bool(self._sent.get(rid, self.states[rid]))
+            have = pins.get(int(relay.pin))
+            if have is None:
+                # The board has never been told about this pin (it rebooted,
+                # or the pin was just changed). Only an ON needs saying.
+                if want and now - self._last_tx.get(rid, 0.0) > 0.6:
+                    self._transmit(rid, PRIORITY_CRITICAL)
+                continue
+            if have != want and now - self._last_tx.get(rid, 0.0) > 0.6:
+                self.corrections += 1
+                self.link.log.emit(
+                    f"[RelayBank] {relay.name} (GPIO {relay.pin}) was "
+                    f"{'ON' if have else 'OFF'} on the board but should be "
+                    f"{'ON' if want else 'OFF'} \u2014 corrected.")
+                self._transmit(rid, PRIORITY_CRITICAL)
 
     def _on_link_state(self, state: str):
         # While the link is down nothing we queue is guaranteed to arrive, so
