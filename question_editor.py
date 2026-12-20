@@ -46,6 +46,7 @@ _EFFECT_LABELS = {
     "SetBreakTime": "Set Break Time (s)",
     "SetLoopCount": "Set Loop Count",
     "PlayVideoFromPlaylist": "Play Video From Playlist",
+    "SpinAgain": "One More Spin (spin this question again)",
 }
 
 
@@ -225,6 +226,10 @@ class AnswerRow(QFrame):
 
     def _effect_changed(self, idx: int):
         self.answer.effect = self.effect.itemData(idx)
+        if (self.answer.effect == "SpinAgain"
+                and self.answer.label.strip() in ("", "Option")):
+            self.answer.label = "One More Spin"
+            self.label_edit.setText(self.answer.label)
         self._refresh_effect_ui()
         self.changed.emit()
 

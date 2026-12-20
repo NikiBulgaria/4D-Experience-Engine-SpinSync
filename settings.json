@@ -160,19 +160,28 @@
           "playlist_index": 1,
           "skip_next_root": false,
           "sync_label_with_video": true
+        },
+        {
+          "label": "One More Spin",
+          "chance_weight": 25.0,
+          "effect": "SpinAgain",
+          "float_value": 0.0,
+          "playlist_index": 0,
+          "skip_next_root": false,
+          "sync_label_with_video": true
         }
       ]
     }
   ],
   "wheel": {
-    "target_max_speed": 750.0,
-    "speed_variance": 220.0,
+    "target_max_speed": 950.0,
+    "speed_variance": 250.0,
     "acceleration_power": 200000.0,
     "bearing_friction": 1.0,
-    "min_spin_time": 0.35,
-    "max_spin_time": 0.8,
-    "spin_time_limit": 35.0,
-    "physics_version": 2,
+    "min_spin_time": 0.45,
+    "max_spin_time": 0.9,
+    "spin_time_limit": 45.0,
+    "physics_version": 3,
     "peg_count": 48,
     "flapper_strength": 0.5,
     "settle_hold": 0.7,

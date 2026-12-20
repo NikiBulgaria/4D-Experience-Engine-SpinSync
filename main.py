@@ -203,6 +203,8 @@ def main() -> int:
         show.enter_show_mode()
 
     show.request_settings.connect(open_settings)
+    # the restart count is set on the show screen; saved with Save Settings
+    show.settings_touched.connect(settings.mark_dirty)
     settings.return_to_show.connect(back_to_show)
     # live edits repaint the show immediately, mid-video
     settings.ui_changed.connect(show.apply_ui_settings)

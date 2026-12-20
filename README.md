@@ -53,6 +53,43 @@ dead stream.
 
 Chipmunk integrates it, resolves the collisions and the joints, and hands back an angle. **Where it lands is not computed, chosen, drawn or nudged anywhere** — it is where the machine ended up.
 
+### 🎲 Every spin: a random start, a hard push, a new speed
+
+* **Random start.** Before every spin the wheel is stood at a fresh angle drawn
+  from the OS cryptographic pool (a new question appears already turned; a
+  re-spin crossfades to its new position, so nothing visibly jumps). This is
+  the strongest fairness guarantee there is: the stop is *start + travel*, and
+  with a uniformly random start that is uniform round the whole circle
+  whatever the physics does — each slice wins in exact proportion to its width,
+  and where the last spin stopped cannot influence the next.
+* **Hard push, always different.** The wheel is let go at a speed drawn evenly
+  between **Spin Speed ± Speed Variance** (default 700–1200 °/s, 1.9–3.3 turns a
+  second), never below 360 °/s and never within 15 % of that range of the
+  previous spin's speed. The hand holds on until the wheel actually reaches it
+  — the old push let go at a fraction of the target because the pegs drag hard
+  at speed. A spin now makes 9–26 turns and lasts about 17 s.
+* Every spin's log line says where it started and how hard it was pushed:
+  `[Wheel] from 155°, anticlockwise at 3.1 turns/s, 17.2 turns in 17.5 s, 573 peg strikes, rocked back and settled at 94.2° → '15 sec'`
+
+### ↻ Automatic restarts
+
+Next to **START SYSTEM** on the show screen is a **↻ RESTARTS** box. Set how many
+times the show should start over by itself, then press START: after each
+natural finish it waits three seconds (`RESTART 1 / 3` on screen) and runs
+again, and the box counts down what is left. **RESET**, `S`, or pressing the
+button during the three-second pause cancels the rest; a show that stops on an
+error never restarts itself. The number is saved with **Save Settings**.
+
+### 🔁 One More Spin
+
+An answer's effect can be **One More Spin** (Game Flow page). If the wheel lands
+on it, the same question is spun again — same slices, new random start, new
+push — so you see what else could have come up. Its chance sets the width of
+its slice like any other answer. After eight in a row the question is spun
+once without it, so the show always moves on, and a question made of nothing
+but One More Spin is skipped. It is currently on **WHICH VIDEO?** only
+(chance 25 against 100 + 100, i.e. about 11 %).
+
 ### 🎯 Nothing picks the winner
 
 There is **one** way a result is produced: the wheel is shoved, it turns until it
@@ -86,16 +123,17 @@ spin-to-spin correlation is **−0.006**, i.e. none. If one particular clip keep
 
 ### What a spin actually looks like
 
-Measured: **~12 seconds, ~6 revolutions, ~330 peg strikes.** It decelerates the way a heavy thing with a good bearing does, and the last few seconds are the interesting part:
+Measured: **~17 seconds, ~15 revolutions, ~550 peg strikes.** It decelerates the way a heavy thing with a good bearing does, and the last few seconds are the interesting part:
 
 ```
-t= 1.0s   0.81 rev/s   peak, ticking rapidly
-t= 3.0s   0.55 rev/s   the ticks become countable
-t= 5.0s   0.33 rev/s
-t= 7.0s   0.15 rev/s   the last revolution takes several seconds
-t= 9.0s   0.00 rev/s   it fails to climb a peg...
-t=10.0s  -0.04 rev/s   ...and the flapper rolls it BACK
-t=11.2s   stopped      settled in the gap between two pegs
+t= 1.0s   2.69 rev/s   just let go, a rattle of strikes
+t= 3.0s   1.97 rev/s
+t= 6.0s   1.17 rev/s   the ticks become countable
+t= 9.0s   0.61 rev/s
+t=12.0s   0.21 rev/s   the last revolution takes several seconds
+t=14.0s   0.03 rev/s   it fails to climb a peg...
+t=14.8s  -0.02 rev/s   ...and the flapper rolls it BACK
+t=16.3s   stopped      settled in the gap between two pegs
 ```
 
 That rock-back is not scripted. The flapper's spring pushes on the last peg it
@@ -141,7 +179,7 @@ sets its loudness relative to the show volume; mute silences it too.
 
 ### Why the old wheel felt like it was shuffling
 
-It launched at up to **7.8 revolutions a second** and was over in four. At that speed a 60 Hz display advances the wheel **30° per frame** — you are not seeing rotation, you are seeing eight unrelated positions a second, which looks exactly like slices being reshuffled. This one tops out near two turns a second, about **8° per frame**, which the eye reads as a spinning wheel. Measured over full spins: **zero frames advance more than 12°**, against a previous maximum of 42°.
+It launched at up to **7.8 revolutions a second** and was over in four. At that speed a 60 Hz display advances the wheel **30° per frame** — you are not seeing rotation, you are seeing eight unrelated positions a second, which looks exactly like slices being reshuffled. This one is let go at 1.9–3.3 turns a second — up to about 20° per frame at 60 Hz — and motion blur averages several sub-frame positions per frame, so it reads as a fast spinning wheel rather than a strobe; it then slows smoothly through every speed down to the crawl.
 
 ### The result is announced *after* the wheel stops
 
@@ -433,8 +471,8 @@ What was left was a smooth closed-form curve of two numbers. Nudge one by a mill
 | Per-slice hit rate vs slice size | χ² = 5.93, df 5, **p = 0.31** → each slice wins in proportion to its width |
 | Spin-to-spin correlation | **−0.006** — where the last one stopped tells you nothing about the next |
 | Same answer as the previous spin | exactly the rate the slice sizes predict (50/50 → 0.49–0.50) |
-| Peg strikes per spin | ~330 |
-| Spin duration | mean 12.3 s, max 18.2 s (hard limit 35 s) |
+| Peg strikes per spin | ~580 (measured before the stronger push: ~330) |
+| Spin duration | about 17 s, longest seen 24.4 s (hard limit 45 s) |
 | Flapper at rest | in or near a gap (median 2° off vertical) |
 | Solver failures | 0 |
 

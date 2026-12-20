@@ -588,9 +588,10 @@ class WheelTab(QWidget):
             g.addWidget(_hint(hint), row, 2)
             self._spins[attr] = sp
 
-        add_row(0, "Spin Speed", "target_max_speed", 60, 3000, 25,
-                "deg/s after the shove \u2014 750 is about two turns a second")
-        add_row(1, "Speed Variance", "speed_variance", 0, 1500, 10, "+/- deg/s")
+        add_row(0, "Spin Speed", "target_max_speed", 360, 3000, 25,
+                "deg/s when the hand lets go \u2014 950 is about 2.6 turns a second")
+        add_row(1, "Speed Variance", "speed_variance", 0, 1500, 10,
+                "+/- deg/s, drawn fresh every spin")
         add_row(2, "Hand Strength", "acceleration_power", 1000, 2000000, 5000,
                 "how hard it can be pushed")
         add_row(3, "Bearing Drag", "bearing_friction", 0.15, 10, 0.05,
@@ -687,9 +688,9 @@ class WheelTab(QWidget):
         trow = QHBoxLayout()
         trow.setSpacing(8)
         self.test_count = QComboBox()
-        for label, n in (("800 spins  (~1 min)", 800),
-                         ("3,000 spins  (~4 min)", 3000),
-                         ("10,000 spins  (~13 min)", 10000)):
+        for label, n in (("800 spins  (~3 min)", 800),
+                         ("3,000 spins  (~12 min)", 3000),
+                         ("10,000 spins  (~40 min)", 10000)):
             self.test_count.addItem(label, n)
         self.test_count.setCurrentIndex(0)
         trow.addWidget(self.test_count, 1)
@@ -780,14 +781,15 @@ class WheelTab(QWidget):
 
     def _refresh_range(self):
         ws = self.cfg.wheel
-        lo = max(120.0, ws.target_max_speed - ws.speed_variance)
-        hi = ws.target_max_speed + ws.speed_variance
+        lo = max(wheel_physics.MIN_RELEASE_DEG,
+                 ws.target_max_speed - ws.speed_variance)
+        hi = max(lo + 60.0, ws.target_max_speed + ws.speed_variance)
         self.range_label.setText(
-            f"Shove speed {lo:.0f}\u2013{hi:.0f} deg/s "
+            f"Every spin starts from a fresh random position and is let go at "
+            f"a fresh random speed between {lo:.0f} and {hi:.0f} deg/s "
             f"({lo / 360:.1f}\u2013{hi / 360:.1f} turns a second), either "
-            f"direction. Above about 900 deg/s the wheel moves more than "
-            f"15\u00b0 between frames and starts to look like it is jumping "
-            f"rather than spinning. No spin can outlast "
+            f"direction, never close to the previous spin's speed. Motion blur "
+            f"keeps fast spins reading as rotation. No spin can outlast "
             f"{ws.spin_time_limit:.0f} s.")
         self.backend_note.setText(
             f"<b>Engine:</b> {wheel_physics.backend_name()}<br>"

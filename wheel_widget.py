@@ -81,6 +81,7 @@ from rng import entropy
 from wheel_physics import angle_to_index, peg_angles, slice_bounds
 
 FLASH_SECONDS = 2.2
+XFADE_SECONDS = 0.35         # old wheel -> wheel at its new random start
 FRAME_MS = 16
 IDLE_FRAME_MS = 110          # attract-mode bulbs, cheap
 BULBS = 24
@@ -124,6 +125,13 @@ class WheelWidget(QWidget):
         self._spin_weights: List[float] = []
         self._spin_start_angle = 0.0
         self._forced = False        # the deadline, not the physics, ended it
+        # Every spin starts from a fresh random angle. A new question already
+        # gets one when its slices go up; this says whether that one is still
+        # unused, so a spin never starts from where the last one stopped.
+        self._start_fresh = False
+        self._xfade_face = None     # the old face, fading out over the new one
+        self._xfade_angle = 0.0
+        self._xfade_t = 0.0
         self._winner_flash: Optional[int] = None
         self._flash_t = 0.0
         self._last_t = time.perf_counter()
@@ -195,7 +203,38 @@ class WheelWidget(QWidget):
         if self.is_spinning:
             self._pending_pieces = list(pieces)
             return
+        self._begin_xfade()
         self._apply_pieces(pieces)
+        self._place_at_random()
+
+    # ----------------------------------------------------------- random start
+    def _place_at_random(self):
+        """Stand the wheel at a fresh angle from the OS cryptographic pool.
+
+        This is the strongest guarantee of a fair wheel there is: whatever the
+        physics does, the stop is start + travel, and with a uniformly random
+        start that is uniform round the whole circle, so each slice wins in
+        exact proportion to its width and where the last spin stopped can
+        never influence the next.
+        """
+        self.sim.place(entropy.uniform(0.0, 360.0))
+        self._prev_angle = self.sim.angle
+        self._frame_delta = 0.0
+        self._start_fresh = True
+        self.update()
+
+    def _begin_xfade(self):
+        """Fade the wheel as it is now out over whatever is drawn next, so a
+        new start position never shows as a jump."""
+        if not self.isVisible() or self._face is None or not self.pieces:
+            return
+        self._xfade_face = self._face
+        self._xfade_angle = self.sim.angle
+        self._xfade_t = 0.0
+        if not self._timer.isActive():
+            self._last_t = time.perf_counter()
+            self._timer.start()
+            self._sync_idle_timer()
 
     def _apply_pieces(self, pieces):
         clean = [(str(lbl), max(0.0, float(w))) for lbl, w in pieces]
@@ -267,6 +306,11 @@ class WheelWidget(QWidget):
         self._winner_flash = None
         self._spin_weights = self.weights()
 
+        if not self._start_fresh:
+            # e.g. the preview's SPIN pressed again on the same slices
+            self._begin_xfade()
+            self._place_at_random()
+        self._start_fresh = False
         self._spin_start_angle = self.sim.angle
         self._forced = False
         self._begin_physics()
@@ -366,7 +410,13 @@ class WheelWidget(QWidget):
             if self._flash_t > FLASH_SECONDS:
                 self._winner_flash = None
 
-        if self._phase == "idle" and self._winner_flash is None:
+        if self._xfade_face is not None:
+            self._xfade_t += dt
+            if self._xfade_t >= XFADE_SECONDS:
+                self._xfade_face = None
+
+        if (self._phase == "idle" and self._winner_flash is None
+                and self._xfade_face is None):
             self._timer.stop()
             self._frame_delta = 0.0
             self._sync_idle_timer()
@@ -460,6 +510,7 @@ class WheelWidget(QWidget):
             "angle": float(sim.angle),
             "start_angle": float(self._spin_start_angle),
             "turns": float(travel),
+            "release": float(getattr(sim, "release_speed", 0.0)),
             "seconds": float(getattr(sim, "elapsed", 0.0)),
             "strikes": int(getattr(sim, "strikes", 0)),
             "rocked_back": bool(getattr(sim, "rocked_back", False)),
@@ -524,6 +575,16 @@ class WheelWidget(QWidget):
         face = self._wheel_face(r)
         target = QRectF(-r, -r, 2 * r, 2 * r)
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        fade_in = 1.0
+        old = self._xfade_face
+        if old is not None:
+            # the previous wheel underneath, the new one fading in over it
+            fade_in = max(0.0, min(1.0, self._xfade_t / XFADE_SECONDS))
+            p.save()
+            p.translate(cx, cy)
+            p.rotate(self._xfade_angle)
+            p.drawPixmap(target, old, QRectF(old.rect()))
+            p.restore()
         samples = self._blur_samples()
         for k, offset in enumerate(samples):
             p.save()
@@ -532,7 +593,7 @@ class WheelWidget(QWidget):
             # Sample k at 1/(k+1) opacity leaves every sample with an equal
             # share of the final pixel: a true box-filter average over the
             # shutter interval, not a fading trail.
-            p.setOpacity(1.0 / (k + 1))
+            p.setOpacity(fade_in / (k + 1))
             if face is not None:
                 p.drawPixmap(target, face, QRectF(face.rect()))
             p.restore()

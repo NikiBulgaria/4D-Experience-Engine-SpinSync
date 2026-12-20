@@ -31,8 +31,8 @@ from PyQt6.QtMultimediaWidgets import QGraphicsVideoItem
 from PyQt6.QtWidgets import (QComboBox, QGraphicsOpacityEffect,
                              QGraphicsProxyWidget, QGraphicsScene,
                              QGraphicsView, QGraphicsWidget, QHBoxLayout,
-                             QLabel, QPushButton, QSizePolicy, QSlider, QStyle,
-                             QWidget)
+                             QLabel, QPushButton, QSizePolicy, QSlider,
+                             QSpinBox, QStyle, QWidget)
 
 import esp_link
 from config import AppConfig, format_time
@@ -48,6 +48,20 @@ QPushButton {
 }
 QPushButton:hover  { background-color: #35c5d0; color: #06282b; }
 QPushButton:pressed{ background-color: #0e6b73; }
+"""
+
+_RESTART_STYLE = """
+QWidget#restartBox {
+    background: rgba(12, 16, 22, 215);
+    border: 2px solid #35c5d0; border-radius: 12px;
+}
+QLabel { color: #dfe4ec; font-weight: 800; font-size: 13px; letter-spacing: 1px; }
+QLabel#restartLeft { color: #35c5d0; font-size: 12px; }
+QSpinBox {
+    background: #1d939e; color: #ffffff; border: none; border-radius: 8px;
+    font-size: 20px; font-weight: 800; padding: 2px 6px; min-width: 58px;
+}
+QSpinBox::up-button, QSpinBox::down-button { width: 18px; }
 """
 
 _TRANSPORT_STYLE = """
@@ -301,6 +315,7 @@ class TransportBar(QWidget):
 # ==========================================================================
 class ShowWindow(QGraphicsView):
     request_settings = pyqtSignal()
+    settings_touched = pyqtSignal(str)       # a setting changed on this screen
 
     def __init__(self, cfg: AppConfig, engine: GameEngine,
                  link: esp_link.EspLink, parent=None):
@@ -353,6 +368,35 @@ class ShowWindow(QGraphicsView):
         self.start_button.clicked.connect(engine.handle_button_press)
         self._button_proxy = QGraphicsProxyWidget(self.overlay)
         self._button_proxy.setWidget(self.start_button)
+
+        # ---- automatic restarts, beside START --------------------------------
+        self.restart_box = QWidget()
+        self.restart_box.setObjectName("restartBox")
+        self.restart_box.setStyleSheet(_RESTART_STYLE)
+        self.restart_box.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        rb = QHBoxLayout(self.restart_box)
+        rb.setContentsMargins(12, 6, 10, 6)
+        rb.setSpacing(8)
+        rlabel = QLabel("\u21bb RESTARTS")
+        rlabel.setToolTip("How many times the show starts over by itself after "
+                          "it finishes. Set it, then press START. RESET (or S) "
+                          "cancels the rest.")
+        self.restart_spin = QSpinBox()
+        self.restart_spin.setRange(0, 99)
+        self.restart_spin.setValue(int(getattr(cfg.ui, "auto_restarts", 0)))
+        self.restart_spin.setToolTip(rlabel.toolTip())
+        # Click to edit only: keyboard focus stays with the show's shortcuts
+        # (Space, arrows), and goes back to them as soon as editing ends.
+        self.restart_spin.setFocusPolicy(Qt.FocusPolicy.ClickFocus)
+        self.restart_spin.valueChanged.connect(self._restarts_edited)
+        self.restart_spin.editingFinished.connect(self.setFocus)
+        self.restart_left = QLabel("")
+        self.restart_left.setObjectName("restartLeft")
+        rb.addWidget(rlabel)
+        rb.addWidget(self.restart_spin)
+        rb.addWidget(self.restart_left)
+        self._restart_proxy = QGraphicsProxyWidget(self.overlay)
+        self._restart_proxy.setWidget(self.restart_box)
 
         # ---- countdown (centre, never fades) ---------------------------------
         self.countdown_label = QLabel("READY")
@@ -470,6 +514,7 @@ class ShowWindow(QGraphicsView):
         engine.question_text.connect(self.question_label.setText)
         engine.countdown_text.connect(self._set_countdown)
         engine.start_button_text.connect(self.start_button.setText)
+        engine.restarts_changed.connect(self._on_restarts)
         engine.fade_wheel.connect(self.set_overlay_visible)
         engine.status_updated.connect(self._on_status)
         engine.timecode_updated.connect(self._on_timecode)
@@ -616,6 +661,14 @@ class ShowWindow(QGraphicsView):
             f"\u25cf {esp_link.state_label(st)}</span>"
             f" <span style='color:#7f8694'>{name}</span>")
 
+    def _restarts_edited(self, value: int):
+        self.cfg.ui.auto_restarts = int(value)
+        self.settings_touched.emit("auto restarts")
+
+    def _on_restarts(self, left: int, total: int):
+        self.restart_left.setText(f"{left} left" if total > 0 else "")
+        self._layout()
+
     def _set_countdown(self, text: str):
         self.countdown_label.setText(text)
         self._countdown_proxy.setVisible(bool(text))
@@ -628,6 +681,10 @@ class ShowWindow(QGraphicsView):
             self.cfg.ui.stop_button_text if self.engine.state != S_IDLE
             else self.cfg.ui.start_button_text)
         self.wheel.set_settings(self.cfg.wheel)
+        # an undo, a load or a page reset may have changed the restart count
+        self.restart_spin.blockSignals(True)
+        self.restart_spin.setValue(int(getattr(self.cfg.ui, "auto_restarts", 0)))
+        self.restart_spin.blockSignals(False)
         self._layout()
         self.timecode.update()
 
@@ -688,6 +745,9 @@ class ShowWindow(QGraphicsView):
 
         bw, bh = min(380.0, w * 0.5), 62.0
         self._button_proxy.setGeometry(QRectF((w - bw) / 2, h * 0.892, bw, bh))
+        rw = max(self.restart_box.sizeHint().width(), 190.0)
+        rx = min((w + bw) / 2 + 14.0, w - rw - 8.0)
+        self._restart_proxy.setGeometry(QRectF(rx, h * 0.892, rw, bh))
 
         self._layout_countdown()
         self._layout_timecode()

@@ -164,6 +164,11 @@ _OMEGA_LO = 3.0                 # rad/s  (~0.5 rev/s)
 
 _DEG = math.pi / 180.0
 _RAD = 180.0 / math.pi
+
+# Never a weak spin: the wheel is always let go at at least this (deg/s).
+MIN_RELEASE_DEG = 360.0
+# The previous spin's release speed, so the next one is never close to it.
+_LAST_RELEASE: list = [None]
 _TAU = 2.0 * math.pi
 
 # The wheel is at rest when it is below this for a continuous window. 0.03 rad/s
@@ -249,20 +254,32 @@ def draw_profile(ws) -> SpinProfile:
     p.inertia = WHEEL_MOMENT * math.exp(entropy.uniform(-0.16, 0.16))
 
     # ---- the hand that spins it ---------------------------------------------
-    # `target_max_speed` is in deg/s, so a hard human spin is around 750 deg/s
-    # (a bit over two turns a second). The push is a real torque held for a real
-    # time, sized so it arrives at the target: tau = I * w / t.
-    variance = max(0.0, _f(ws, "speed_variance", 220.0))
-    target_deg = max(120.0, _f(ws, "target_max_speed", 750.0)
-                     + entropy.uniform(-variance, variance))
+    # The speed the wheel is LET GO at, in deg/s: drawn evenly between
+    # target - variance and target + variance, never below MIN_RELEASE_DEG (no
+    # feeble spins), and never close to the previous spin's speed, so no two
+    # spins in a row are pushed alike. The hand holds on until it gets there —
+    # the pegs drag hard at speed, and the old push gave up at the drag and
+    # let go at a fraction of the target.
+    variance = max(0.0, _f(ws, "speed_variance", 250.0))
+    centre = _f(ws, "target_max_speed", 950.0)
+    lo = max(MIN_RELEASE_DEG, centre - variance)
+    hi = max(lo + 60.0, centre + variance)
+    gap = 0.15 * (hi - lo)
+    target_deg = entropy.uniform(lo, hi)
+    for _ in range(64):
+        prev = _LAST_RELEASE[0]
+        if prev is None or abs(target_deg - prev) >= gap:
+            break
+        target_deg = entropy.uniform(lo, hi)
+    _LAST_RELEASE[0] = target_deg
     p.target_omega = target_deg * _DEG
-    lo, hi = sorted((_f(ws, "min_spin_time", 0.35), _f(ws, "max_spin_time", 0.8)))
-    p.push_time = max(0.12, entropy.uniform(max(0.1, lo), max(0.15, hi)))
-    wanted = p.inertia * p.target_omega / p.push_time
-    # A person can only push so hard. `acceleration_power` carries the old
-    # inspector scale, so it is mapped rather than used directly.
-    ceiling = max(20.0, _f(ws, "acceleration_power", 200000.0) / 900.0)
-    p.hand_torque = min(wanted, ceiling) * entropy.uniform(0.85, 1.15)
+    lo, hi = sorted((_f(ws, "min_spin_time", 0.45), _f(ws, "max_spin_time", 0.9)))
+    p.push_time = max(0.2, entropy.uniform(max(0.15, lo), max(0.2, hi)))
+    # Strong enough to get there in well under the push time against the pegs.
+    # `acceleration_power` carries the old inspector scale, so it is mapped.
+    wanted = 1.8 * p.inertia * p.target_omega / p.push_time
+    ceiling = max(40.0, _f(ws, "acceleration_power", 200000.0) / 900.0)
+    p.hand_torque = max(40.0, min(wanted, ceiling)) * entropy.uniform(0.9, 1.1)
 
     # ---- what slows it down --------------------------------------------------
     # One knob, `bearing_friction`, scales all three losses together, so "spins
@@ -376,6 +393,7 @@ class _PymunkSim:
         self.settled = True
         self.blew_up = False
         self.rocked_back = False    # reversed against the flapper at the end
+        self.release_speed = 0.0    # deg/s when the hand let go
         # Set to a list by the renderer to receive (time, impact m/s) for every
         # peg strike — the click track. None (the default) records nothing, so
         # the thousands of spins in the self test cost no memory.
@@ -570,10 +588,36 @@ class _PymunkSim:
         self._back = 0.0
         self.blew_up = False
         self.rocked_back = False
+        self.release_speed = 0.0
         self.settled = False
         if self.hits is not None:
             self.hits.clear()
         return p
+
+    def place(self, angle: float):
+        """Stand the wheel at `angle`, at rest, with the flapper hanging free.
+
+        Every spin starts from a fresh random position (WheelWidget draws it
+        from the OS cryptographic pool). However the physics behaves, the stop
+        is then start + travel with a uniformly random start — uniform over
+        the circle by construction, so each slice wins in exact proportion to
+        its width.
+        """
+        self.angle = float(angle) % 360.0
+        self.omega = 0.0
+        self.flapper_angle = 0.0
+        if self.space is None:
+            return                      # built at this angle by launch()
+        self.wheel.angle = -self.angle * _DEG
+        self.wheel.angular_velocity = 0.0
+        self.flapper.angle = 0.0
+        self.flapper.angular_velocity = 0.0
+        if not self._arm_clear(self.peg_phase):
+            # a peg would sit inside the hanging arm: move the ring half a gap
+            elasticity = self.profile.elasticity if self.profile else 0.2
+            self._set_pegs(self.peg_count,
+                           self.peg_phase + 180.0 / max(1, self.peg_count),
+                           elasticity)
 
     def force_settle(self):
         """Stop, right now, from any state. The public escape hatch."""
@@ -641,10 +685,15 @@ class _PymunkSim:
         # The hand. A constant push in the chosen direction for push_time,
         # backing off as the wheel catches up so it does not overshoot.
         if self._push_left > 0.0:
-            slip = 1.0 - speed / p.target_omega
-            if slip > 0.0:
-                torque += -p.direction * p.hand_torque * slip
+            # Pushes flat out until close to the release speed, then holds it
+            # there: the wheel leaves the hand at the speed that was drawn.
+            err = p.target_omega - speed
+            if err > 0.0:
+                torque += -p.direction * p.hand_torque * min(
+                    1.0, err / (0.08 * p.target_omega))
             self._push_left -= h
+            if self._push_left <= 0.0:
+                self.release_speed = speed * _RAD
         elif self._rephase_to is not None:
             if speed >= self._rephase_min:
                 self._try_rephase()
@@ -772,6 +821,7 @@ class _AnalyticSim:
         self.settled = True
         self.blew_up = False
         self.rocked_back = False
+        self.release_speed = 0.0
         self.hits: Optional[list] = None
         self.peg_count = 48
         self.peg_phase = float(peg_phase) % 360.0
@@ -811,8 +861,16 @@ class _AnalyticSim:
         self.flapper_angle = 0.0
         self.blew_up = False
         self.rocked_back = False
+        self.release_speed = 0.0
         self.settled = False
         return p
+
+    def place(self, angle: float):
+        self.angle = float(angle) % 360.0
+        self._w = 0.0
+        self.omega = 0.0
+        self.flapper_angle = 0.0
+        self._peg_slot = self._slot()
 
     def force_settle(self):
         self._w = 0.0
@@ -843,10 +901,13 @@ class _AnalyticSim:
         torque = 0.0
 
         if self._push_left > 0.0:
-            slip = 1.0 - speed / p.target_omega
-            if slip > 0.0:
-                torque += p.direction * p.hand_torque * slip
+            err = p.target_omega - speed
+            if err > 0.0:
+                torque += p.direction * p.hand_torque * min(
+                    1.0, err / (0.08 * p.target_omega))
             self._push_left -= h
+            if self._push_left <= 0.0:
+                self.release_speed = speed * _RAD
         elif self._rephase_to is not None:
             # No geometry to collide with here, so the move is free; done at
             # full speed for the same reason as in the real solver.
@@ -990,7 +1051,8 @@ def angle_to_index(angle: float, weights: Sequence[float]) -> int:
 
 # ================================================================ measurements
 def uniformity_test(ws, spins: int = 600, bins: int = 36,
-                    progress=None, should_stop=None) -> dict:
+                    progress=None, should_stop=None,
+                    random_start: bool = True) -> dict:
     """Chi-square the landing angle against a flat distribution."""
     bins = max(8, int(bins))
     spins = max(bins * 8, int(spins))
@@ -1001,6 +1063,8 @@ def uniformity_test(ws, spins: int = 600, bins: int = 36,
     angles: List[float] = []
     done = 0
     for i in range(spins):
+        if random_start:
+            sim.place(entropy.uniform(0.0, 360.0))
         sim.run_to_rest(ws)
         counts[int(sim.angle / width)] += 1
         total_seconds += sim.elapsed
@@ -1029,7 +1093,8 @@ def uniformity_test(ws, spins: int = 600, bins: int = 36,
 
 
 def weight_test(ws, weights: Sequence[float], spins: int = 600,
-                progress=None, should_stop=None) -> dict:
+                progress=None, should_stop=None,
+                random_start: bool = True) -> dict:
     """Do the slices win as often as their chance weights say?"""
     clean = [max(0.0, float(w)) for w in weights] or [1.0]
     if sum(clean) <= 0:
@@ -1040,6 +1105,8 @@ def weight_test(ws, weights: Sequence[float], spins: int = 600,
     sim = new_sim()
     spins = max(100, int(spins))
     for i in range(spins):
+        if random_start:
+            sim.place(entropy.uniform(0.0, 360.0))
         sim.run_to_rest(ws)
         a = (360.0 - sim.angle) % 360.0
         for idx, (lo, hi) in enumerate(bounds):

@@ -47,6 +47,9 @@ _LOADED = (QMediaPlayer.MediaStatus.LoadedMedia,
 _REUSABLE = _LOADED + (QMediaPlayer.MediaStatus.EndOfMedia,)
 
 PLAY_TICK_MS = 10          # trigger resolution; see _playing_tick
+# "One More Spin" can land several times in a row; after this many in a row the
+# question is spun without that slice so the show always moves on.
+SPIN_AGAIN_CAP = 8
 TIMECODE_EVERY = 0.066     # s; the on-screen clock does not need 100 Hz
 INTERP_CAP = 0.12          # s; never extrapolate the decoder clock further
 
@@ -66,6 +69,7 @@ class GameEngine(QObject):
     fade_wheel = pyqtSignal(bool)             # FadeCanvas(show)
     start_button_text = pyqtSignal(str)
     relays_changed = pyqtSignal(dict)
+    restarts_changed = pyqtSignal(int, int)   # restarts left, batch total
     log = pyqtSignal(str)
 
     def __init__(self, cfg: AppConfig, parent=None):
@@ -115,6 +119,12 @@ class GameEngine(QObject):
         self._preparing = False
         self._spin_rescued = False
         self._respins = 0
+        self._current_is_root = True
+        self._spin_again_streak = 0
+        # automatic restarts (UiSettings.auto_restarts)
+        self._restarts_left = 0
+        self._restarts_total = 0
+        self._restart_pending = False
         self._prepare_attempt = 0
         self._tried_paths: set = set()
         # The picture-less cue runs on a wall clock kept as an anchor: "at
@@ -242,10 +252,55 @@ class GameEngine(QObject):
 
     # ================================================================= START / STOP
     def handle_button_press(self):
+        if self._restart_pending:
+            # pressed during the pause before an automatic restart: cancel it
+            self._cancel_restarts()
+            self.log.emit("Automatic restarts cancelled.")
+            self._set_state(S_IDLE)
+            self.start_button_text.emit(self.cfg.ui.start_button_text)
+            return
         if self.state == S_IDLE:
+            # START arms a fresh batch of automatic restarts
+            self._restarts_total = max(0, int(getattr(self.cfg.ui,
+                                                      "auto_restarts", 0)))
+            self._restarts_left = self._restarts_total
+            self.restarts_changed.emit(self._restarts_left,
+                                       self._restarts_total)
             self.start_sequence()
         else:
             self.stop_all()
+
+    # ------------------------------------------------------ automatic restarts
+    def _cancel_restarts(self):
+        self._restart_pending = False
+        if self._restarts_left or self._restarts_total:
+            self._restarts_left = 0
+            self._restarts_total = 0
+            self.restarts_changed.emit(0, 0)
+
+    def _finish_run(self):
+        """The show reached its natural end. Restart it if a batch of
+        automatic restarts is still running; a RESET never comes here."""
+        self.stop_all(keep_restarts=True)
+        if self._restarts_left <= 0:
+            self._cancel_restarts()
+            return
+        self._restarts_left -= 1
+        done = self._restarts_total - self._restarts_left
+        self.restarts_changed.emit(self._restarts_left, self._restarts_total)
+        self.log.emit(f"Automatic restart {done} of {self._restarts_total}.")
+        self.question_text.emit(f"RESTART {done} / {self._restarts_total}")
+        self.start_button_text.emit(self.cfg.ui.stop_button_text)
+        self._restart_pending = True
+        ep = self._epoch
+
+        def _go():
+            if (ep != self._epoch or not self._restart_pending
+                    or self.state != S_IDLE):
+                return
+            self._restart_pending = False
+            self.start_sequence()
+        QTimer.singleShot(3000, _go)
 
     def start_sequence(self):
         if self.state != S_IDLE:
@@ -277,8 +332,12 @@ class GameEngine(QObject):
                 if a.sub_question is not None:
                     self._reset_answer_counts([a.sub_question])
 
-    def stop_all(self):
+    def stop_all(self, keep_restarts: bool = False):
         """StopAll port — cancels every pending sequence step.
+
+        Any stop other than the show's natural end (RESET, S, an error that
+        recovers here) also cancels the remaining automatic restarts, so a
+        broken flow can never restart itself in a loop.
 
         This is also the recovery path for anything unexpected, so it has to
         clear EVERY piece of per-run state. Anything left behind here shows up
@@ -286,6 +345,8 @@ class GameEngine(QObject):
         """
         self._epoch += 1
         self._spin_serial += 1                 # invalidate any pending spin
+        if not keep_restarts:
+            self._cancel_restarts()
         self._preparing = False
         self._virtual = False
         self._v_paused = False
@@ -316,7 +377,8 @@ class GameEngine(QObject):
         self._set_state(S_IDLE)
 
     # ================================================================= QUESTIONS
-    def load_question(self, q: Optional[GameQuestion], is_root: bool = True):
+    def load_question(self, q: Optional[GameQuestion], is_root: bool = True,
+                      respin: bool = False):
         """Put a question on the wheel and spin it.
 
         `is_root` is what keeps the skip mechanics honest: only answering a
@@ -327,6 +389,9 @@ class GameEngine(QObject):
         if q is None:
             self.stop_all()
             return
+        if not respin:
+            self._spin_again_streak = 0
+        self._current_is_root = is_root
 
         # Claim the root BEFORE deciding whether the question is usable. If an
         # empty root question is skipped while the index still points at it, the
@@ -398,9 +463,16 @@ class GameEngine(QObject):
         if q.mode == "RemoveOptionAfterUse" and q.max_picks > 0:
             fresh = [a for a in pool if a.times_picked < q.max_picks]
             if fresh:
-                return fresh
-            for a in pool:                        # all used up -> start again
-                a.times_picked = 0
+                pool = fresh
+            else:
+                for a in pool:                    # all used up -> start again
+                    a.times_picked = 0
+        real = [a for a in pool if a.effect != "SpinAgain"]
+        if not real:
+            # Nothing but "One More Spin": it would spin forever.
+            return []
+        if self._spin_again_streak >= SPIN_AGAIN_CAP:
+            return real
         return pool
 
     def on_wheel_result(self, winner_index: int):
@@ -427,8 +499,10 @@ class GameEngine(QObject):
                    else ("rocked back and settled" if report.get("rocked_back")
                          else "settled"))
             self.log.emit(
-                f"[Wheel] {'clockwise' if report.get('clockwise') else 'anticlockwise'}"
-                f", {report.get('turns', 0.0):.1f} turns in "
+                f"[Wheel] from {report.get('start_angle', 0.0):.0f}\u00b0, "
+                f"{'clockwise' if report.get('clockwise') else 'anticlockwise'}"
+                f" at {report.get('release', 0.0) / 360.0:.1f} turns/s, "
+                f"{report.get('turns', 0.0):.1f} turns in "
                 f"{report.get('seconds', 0.0):.1f} s, "
                 f"{report.get('strikes', 0)} peg strikes, {how} at "
                 f"{report.get('angle', 0.0):.1f}\u00b0 \u2192 "
@@ -465,6 +539,16 @@ class GameEngine(QObject):
             choice = q.answers[0]
         choice.times_picked += 1
         self.log.emit(f"[{q.log_name}] -> {choice.label}")
+
+        if choice.effect == "SpinAgain":
+            # Same question, same slices, a fresh random start and push.
+            self._spin_again_streak += 1
+            self.question_text.emit("ONE MORE SPIN!")
+            self._update_status()
+            is_root = self._current_is_root
+            self._later(1.8, lambda: self.load_question(q, is_root=is_root,
+                                                        respin=True))
+            return
 
         if choice.effect == "SetBreakTime":
             self.session_break_time = max(0.0, float(choice.float_value))
@@ -952,7 +1036,7 @@ class GameEngine(QObject):
             self._break_sequence()
         else:
             self.log.emit("Last repeat finished — no closing break.")
-            self.stop_all()
+            self._finish_run()
 
     # ================================================================= BREAK / LOOP
     def _break_sequence(self):

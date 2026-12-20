@@ -61,7 +61,10 @@ def relay_color(index: int) -> str:
 
 
 
-ANSWER_EFFECTS = ["None", "SetBreakTime", "SetLoopCount", "PlayVideoFromPlaylist"]
+# "SpinAgain" is "One More Spin": landing on it spins the SAME question again,
+# with the same slices, from a fresh random position.
+ANSWER_EFFECTS = ["None", "SetBreakTime", "SetLoopCount", "PlayVideoFromPlaylist",
+                  "SpinAgain"]
 QUESTION_MODES = ["InfiniteRandom", "RemoveOptionAfterUse"]
 
 # Priorities — mirror of EspPriority in TrafficManager.cs
@@ -298,20 +301,23 @@ class WheelSettings:
     #   min/max_spin_time  how long the hand stays on the rim, in seconds.
     #   bearing_friction   one knob scaling dry friction, oil drag and air drag
     #                      together, so "coasts for longer" stays intuitive.
-    # A spin on these defaults runs about 12 s and makes 5 turns.
-    physics_version: int = 2
-    target_max_speed: float = 750.0
-    speed_variance: float = 220.0
+    # target_max_speed +/- speed_variance is the RELEASE speed: the speed the
+    # wheel leaves the hand at, drawn fresh every spin, never below 360 deg/s
+    # and never close to the previous spin's. A spin on these defaults lets
+    # go at 1.9-3.3 turns a second, runs about 17 s and makes about 15 turns.
+    physics_version: int = 3
+    target_max_speed: float = 950.0
+    speed_variance: float = 250.0
     acceleration_power: float = 200000.0    # legacy scale; caps the hand torque
     bearing_friction: float = 1.0
-    min_spin_time: float = 0.35
-    max_spin_time: float = 0.8
+    min_spin_time: float = 0.45
+    max_spin_time: float = 0.9
     # Hard ceiling on one spin, in seconds. The simulation brakes into this and
     # force-settles at it, so it is a real guarantee rather than a hope, and the
     # show's "the wheel never answered" watchdog is sized from the same number.
     # They used to be independent, which is how a legitimate 18.8 s spin ended
     # up being cut off by a 17 s watchdog roughly once in a hundred.
-    spin_time_limit: float = 35.0
+    spin_time_limit: float = 45.0
     # The physical machine. More pegs means more collisions and a more chaotic
     # result; the flapper strength sets how hard the arm springs back onto them.
     peg_count: int = 48
@@ -390,21 +396,25 @@ class WheelSettings:
             version = int(d.get("physics_version", 1))
         except (TypeError, ValueError):
             version = 1
-        w.physics_version = 2
+        w.physics_version = 3
         if version >= 2:
-            w.target_max_speed = num("target_max_speed", 50.0, 5000.0, 750.0)
-            w.speed_variance = num("speed_variance", 0.0, 2000.0, 220.0)
             w.acceleration_power = num("acceleration_power", 1000.0, 2000000.0, 200000.0)
             w.bearing_friction = num("bearing_friction", 0.15, 10.0, 1.0)
-            w.min_spin_time = num("min_spin_time", 0.1, 5.0, 0.35)
-            w.max_spin_time = num("max_spin_time", 0.1, 5.0, 0.8)
-            w.spin_time_limit = num("spin_time_limit", 8.0, 180.0, 35.0)
             w.flapper_strength = num("flapper_strength", 0.0, 1.0, 0.5)
             w.settle_hold = num("settle_hold", 0.0, 5.0, 0.7)
             try:
                 w.peg_count = max(12, min(120, int(d.get("peg_count", 48))))
             except (TypeError, ValueError):
                 w.peg_count = 48
+        if version >= 3:
+            # Version 3 made the speed the RELEASE speed (the hand now holds on
+            # until the wheel gets there) and spins much harder. Older files
+            # carry the old, gentler numbers, so those few are reset once.
+            w.target_max_speed = num("target_max_speed", 50.0, 5000.0, 950.0)
+            w.speed_variance = num("speed_variance", 0.0, 2000.0, 250.0)
+            w.min_spin_time = num("min_spin_time", 0.1, 5.0, 0.45)
+            w.max_spin_time = num("max_spin_time", 0.1, 5.0, 0.9)
+            w.spin_time_limit = num("spin_time_limit", 8.0, 180.0, 45.0)
         w.text_padding = num("text_padding", 0.2, 0.95, 0.62)
         w.show_pegs = bool(d.get("show_pegs", True))
 
@@ -577,6 +587,11 @@ class UiSettings:
     # clip is paused and the timeline state is restored the moment it resumes,
     # so a seat shaker or fan does not keep running over a frozen frame.
     pause_releases_relays: bool = True
+    # ---- automatic restarts ----
+    # Set next to the START button on the show screen. START runs the show,
+    # then restarts it this many more times on its own after each natural
+    # finish. RESET (or S) cancels the rest.
+    auto_restarts: int = 0
 
     def to_dict(self):
         return {
@@ -603,6 +618,7 @@ class UiSettings:
             "audio_device": self.audio_device,
             "audio_device_name": self.audio_device_name,
             "pause_releases_relays": self.pause_releases_relays,
+            "auto_restarts": int(self.auto_restarts),
         }
 
     @staticmethod
@@ -617,6 +633,7 @@ class UiSettings:
         u.show_status_bar = bool(d.get("show_status_bar", u.show_status_bar))
         u.test_live_hardware = bool(d.get("test_live_hardware", u.test_live_hardware))
         u.start_button_text = str(d.get("start_button_text", u.start_button_text))
+        u.auto_restarts = _num(d, "auto_restarts", 0, 0, 99, int)
         u.stop_button_text = str(d.get("stop_button_text", u.stop_button_text))
         u.volume = _num(d, "volume", u.volume, 0.0, 1.0)
         u.muted = bool(d.get("muted", u.muted))
