@@ -16,7 +16,8 @@ Wires everything together the way the Unity scene did:
                    using right now -- headphones plugged in mid-show take the
                    sound with no restart.
 On exit every relay is commanded OFF before the socket closes; if the app is
-killed hard, the firmware's own 1.5 s heartbeat timeout kills them anyway.
+killed hard, the firmware's own failsafe (4 s with the new firmware, 1.5 s
+with the old) kills them anyway.
 """
 
 from __future__ import annotations
@@ -116,7 +117,7 @@ def _install_crash_guard(report):
 
     PyQt6 answers an exception that escapes a slot by calling qFatal(), which
     aborts the process: one bug in one button handler would end a live show
-    mid-video (the board then drops every relay 1.5 s later). Instead the
+    mid-video (the board then drops every relay a few seconds later). Instead the
     error is written to errors.log beside the settings, reported in the
     settings status line, and the event loop carries on. The engine's own
     watchdogs and STOP recover the flow from there.

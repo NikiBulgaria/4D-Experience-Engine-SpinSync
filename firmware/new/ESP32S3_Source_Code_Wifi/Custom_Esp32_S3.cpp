@@ -36,20 +36,35 @@ IPAddress Uduino_Esp32::getRemote() {
   return remote;
 }
 
+void Uduino_Esp32::setPacketHook(void (*hook)()) {
+  packetHook = hook;
+}
+
 void Uduino_Esp32::update() {
   Uduino::update();
 
   int packetSize = 0;
   int guard = 0;
 
-  while ((packetSize = UDP_Receiver.parsePacket()) > 0 && guard < 12) {
+  // Drain everything that is queued, not one datagram per loop: lwIP's UDP
+  // queue is only a few packets deep and anything past it is thrown away.
+  while ((packetSize = UDP_Receiver.parsePacket()) > 0 && guard < 32) {
     guard++;
     remote = UDP_Receiver.remoteIP();
+    if (packetHook != NULL) packetHook();
 
+    // One datagram is one command. Uduino only runs a command when it sees a
+    // carriage return, so a command sent with "\n" or no line ending at all
+    // used to sit in the buffer forever (and then corrupt the next one). If
+    // the datagram ends with text that was never terminated, terminate it.
+    bool unterminated = false;
     while (UDP_Receiver.available()) {
       char c = (char)UDP_Receiver.read();
+      if (c == '\r') unterminated = false;
+      else if (isprint((unsigned char)c)) unterminated = true;
       Uduino::update(c);
     }
+    if (unterminated) Uduino::update('\r');
   }
 }
 

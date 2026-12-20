@@ -23,12 +23,18 @@ class Uduino_Esp32 : public Uduino
     bool hasRemote();
     IPAddress getRemote();
 
+    // Called once for every datagram that arrives, before its text is parsed.
+    // The sketch uses it to keep the relay failsafe fed: any packet at all from
+    // the PC proves the PC is alive, not only a "Heartbeat".
+    void setPacketHook(void (*hook)());
+
     static void printIdentity(char identity[]);
 
   private:
     WiFiUDP UDP_Receiver;
     unsigned int port = 4222;
     IPAddress remote = IPAddress(0, 0, 0, 0);
+    void (*packetHook)() = NULL;
 
     char sendBuffer[SEND_MAX_BUFFER];
     int sendBufferPosition = 0;

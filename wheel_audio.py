@@ -147,7 +147,7 @@ class TickPlayer(QObject):
         """Play one click for a collision of the given impact speed."""
         if not self.enabled() or impact_speed < SILENT_BELOW:
             return
-        now = time.monotonic()
+        now = time.perf_counter()
         if now - self._last < MIN_GAP:
             return
         self._last = now

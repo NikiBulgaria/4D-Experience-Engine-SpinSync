@@ -15,11 +15,11 @@ TWO KINDS OF RANDOM, AND WHY BOTH ARE HERE
                        seed to recover and no sequence to extrapolate. Costs
                        roughly 1-2 us a draw, which is 30x slower.
 
-Everything that decides an *outcome* comes from SystemRandom: the winner in
-draw mode, and every physical constant of a spin — direction, inertia, push
-torque and duration, bearing drag, air drag, dry friction, flapper stiffness,
-peg phase. That is a few dozen draws per spin, so the cost is invisible and the
-unpredictability is absolute.
+Nothing here ever picks a winner. What comes from SystemRandom is the push and
+the machine for each spin — direction, push torque and duration, inertia,
+bearing drag, air drag, dry friction, flapper stiffness, peg phase — and the
+wheel's physics decides where that push ends up. That is a few dozen draws per
+spin, so the cost is invisible and the unpredictability is absolute.
 
 The wheel's bearing-noise process is different. It needs a fresh number every
 substep — thousands per spin — and paying 1-2 us for each of them would make
@@ -36,16 +36,17 @@ MODES
 =====
   "system"  (default)  as described above — unpredictable.
   "fast"               Mersenne Twister everywhere, and `spin_stream()` becomes
-                       reproducible. Only for making a test rig repeatable on
-                       purpose; it is NOT unpredictable, and the Wheel page
-                       says so out loud.
+                       reproducible. Only for test code that wants a repeatable
+                       run on purpose; it is NOT unpredictable. The app never
+                       uses it: settings always load as "system" and the Wheel
+                       page no longer offers it.
 """
 
 from __future__ import annotations
 
 import os
 import random
-from typing import List, Optional, Sequence
+from typing import Optional, Sequence
 
 
 class Entropy:
@@ -104,27 +105,6 @@ class Entropy:
 
     def chance(self, percent: float) -> bool:
         return self._rng.random() * 100.0 < percent
-
-    def weighted_index(self, weights: List[float]) -> int:
-        """Pick an index with probability proportional to its weight.
-
-        Used by the wheel's "draw" outcome mode, where the odds must be exactly
-        the configured percentages rather than whatever the geometry produces.
-        """
-        clean = [max(0.0, float(w)) for w in weights]
-        if not clean:
-            return 0
-        total = sum(clean)
-        if total <= 0:
-            return self._rng.randrange(len(clean))
-        # random() * total is drawn from the CSPRNG when mode == "system"
-        target = self._rng.random() * total
-        cumulative = 0.0
-        for i, w in enumerate(clean):
-            cumulative += w
-            if target < cumulative:
-                return i
-        return len(clean) - 1
 
     # ------------------------------------------------------- fast sub-stream
     def spin_stream(self, seed: Optional[int] = None) -> random.Random:

@@ -461,6 +461,10 @@ class ShowWindow(QGraphicsView):
         engine.wheel_rebuild.connect(self.wheel.set_pieces)
         engine.spin_requested.connect(self.wheel.spin)
         engine.wheel_reset.connect(self.wheel.reset_spin_state)
+        # report first: it is emitted before spin_ended, so the log line that
+        # explains the spin always precedes the answer it produced
+        self.wheel.spin_report.connect(engine.note_spin)
+        self.wheel.problem.connect(engine.log.emit)
         self.wheel.spin_ended.connect(engine.on_wheel_result)
 
         engine.question_text.connect(self.question_label.setText)
@@ -473,6 +477,7 @@ class ShowWindow(QGraphicsView):
         engine.state_changed.connect(self._on_engine_state)
         link.state_changed.connect(lambda _s: self._refresh_status_right())
         link.board_identity.connect(lambda _n: self._refresh_status_right())
+        link.board_event.connect(self.show_board_event)
 
         self._refresh_status_right()
 
@@ -494,6 +499,20 @@ class ShowWindow(QGraphicsView):
 
     def show_audio_device(self, name: str):
         self.show_toast(f"🔊&nbsp; Sound → <b>{name}</b>")
+
+    def show_board_event(self, kind: str, _text: str):
+        """A relay drop-out must never again be silent. The full explanation
+        goes to the log; the screen gets the headline."""
+        reason = (self.link.board or {}).get("reset", "")
+        headline = {
+            "reboot": ("⚠&nbsp; ESP32 restarted"
+                       + (f" (<b>{reason}</b>)" if reason else "")
+                       + " — relays re-sent"),
+            "failsafe": "⚠&nbsp; Relays dropped: network gap — re-sent",
+            "wifi": "📶&nbsp; ESP32 WiFi reconnected",
+        }.get(kind)
+        if headline:
+            self.show_toast(headline, 6.0 if kind != "wifi" else 3.5)
 
     def _fade_toast(self, show: bool):
         self._toast_anim.stop()

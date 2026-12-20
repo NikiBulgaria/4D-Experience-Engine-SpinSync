@@ -8,96 +8,101 @@ scale in SI units. Every number below is a physical quantity you could measure
 on a real machine:
 
     wheel     1.50 m across, 20 kg, so I = 1/2 M R^2 = 5.6 kg.m^2
+    bearing   dry (Coulomb) friction solved by Chipmunk itself, so it both
+              slows the wheel and HOLDS it still once it stops — up to its
+              limit and no further
     pegs      48 steel pins, 14 mm, set on a 0.70 m ring
-    flapper   a 30 g leather tongue 0.22 m long, hanging by its own weight
-              from a pin above the rim, on a light return spring
+    flapper   a 30 g leather tongue 0.21 m long, hanging by its own weight
+              from a pin above the rim, on a light return spring; its tip
+              reaches about 2 cm in among the pegs
     gravity   9.81 m/s^2, which is what holds the flapper down on the pegs
 
-The app does not compute the motion. It builds that machine once per spin and
-then, every substep, sets a single torque on the wheel:
+THERE IS NO WINNER UNTIL THE WHEEL STOPS
+========================================
+Nothing in this file — or anywhere else in the app — picks a result and then
+steers the wheel to it. There is no "draw" mode any more. The chance numbers
+on the Game Flow page only decide how WIDE each slice is painted (a 0 % answer
+is simply not on the wheel). The app shoves the wheel, Chipmunk integrates it
+peg strike by peg strike until it is at rest, and whatever slice is under the
+pointer at that moment is the answer. A slice twice as wide is under the
+pointer twice as often, exactly as on a real wheel, and for no other reason.
 
-    tau = tau_hand  -  c_v * w  -  c_q * w|w|  -  tau_bearing * sign(w)  +  noise
-          ^push        ^viscous   ^air drag      ^dry friction
+Every substep the app sets a single torque on the wheel:
 
-Chipmunk integrates it, resolves the peg/flapper collisions and the joints, and
-hands back an angle. Nothing about where it lands is computed, chosen, drawn or
-nudged — it is where the machine ended up.
+    tau = tau_hand  -  c_v * w  -  c_q * w|w|  +  noise
+          ^push        ^oil        ^air
 
-HOW IT BEHAVES, AND WHY THAT MATTERS
-====================================
-Measured on the shipping defaults: a spin runs about **15 seconds**, makes
-**10 or so revolutions**, and delivers roughly **550 peg strikes**. It starts at
-about two turns a second, which is fast but readable, and then it slows the way
-a heavy thing with a good bearing actually slows:
+and Chipmunk adds the bearing's dry friction (a motor constraint with a
+limited torque — the standard Chipmunk way to model Coulomb friction), resolves
+the peg/flapper collisions and the joints, and hands back an angle.
 
-    ~2 rev/s   fast, ticking rapidly
-    ~1 rev/s   the ticks become countable
-    ~0.2 rev/s the last revolution takes several seconds
-    crawling   it climbs each peg individually, visibly losing the fight
-    rock-back  it fails to clear one, rolls back against the flapper, settles
+HOW IT BEHAVES
+==============
+Measured on the shipping defaults: a spin runs about 12 seconds, makes about
+five turns and delivers a few hundred peg strikes. It starts at about two turns
+a second — fast but readable — and slows the way a heavy wheel on a good
+bearing slows: a rattle, then countable ticks, then it climbs the last pegs
+one at a time. Often it fails to clear one, the flapper's spring pushes it
+back, and it rocks to rest in the gap between two pegs. It never stops balanced
+on top of a peg with the flapper bent sideways: the bearing can only hold so
+much, and a bent flapper pushes harder than that.
 
-The previous version launched at up to **7.8 revolutions a second** and was
-over in four. At that speed a 60 Hz display advances the wheel 30 degrees per
-frame: it does not look like a wheel spinning, it looks like slices being
-shuffled, because you are seeing eight unrelated positions a second. That is
-almost certainly what "it feels like it is picking a random shuffled option"
-was describing. This version tops out near two turns a second — about 12
-degrees per frame — which the eye reads as rotation.
+The earlier model killed the wheel's speed outright below a threshold — an
+infinitely strong brake — which let it freeze with the flapper still bent
+50 degrees against a peg. That looks like something reached in and stopped it.
 
-RESULT TIMING
-=============
-The winner is not announced when the solver settles. `WheelWidget` holds the
-result for a beat after the wheel is visibly at rest, so the sequence the
-audience sees is: wheel stops, slice lights up, show moves on. The old order —
-result first, wheel still visibly moving — is the other half of the report this
-rewrite addresses.
+WHAT YOU SEE IS WHAT IS SOLVED
+==============================
+The renderer draws the pegs exactly where the solver has them (`peg_angles()`)
+and the flapper at the solver's angle. The earlier renderer mirrored the peg
+ring, so the drawn pegs were up to half a peg spacing away from the real ones
+and the flapper appeared to rest in mid-air between them.
+
+ONE MACHINE, NOT A NEW ONE PER SPIN
+===================================
+The space is built once and kept. A spin starts from exactly the state the
+last one ended in — the same wheel angle and the same flapper — the way a real
+wheel does. What changes per spin is what changes on a real wheel between
+pushes: how it is pushed, how warm and loose the bearing is, the flapper's
+spring and bounce. All of it is drawn from the OS cryptographic pool.
+
+FAIRNESS: THE PEG RING IS RE-PHASED MID-SPIN
+===========================================
+A flapper strong enough to stop the wheel also quantises where it can rest —
+to the gaps between pegs. With pegs fixed relative to the artwork, those gaps
+fall on the same slice edges every time and a thin slice can end up favoured
+or starved depending on where its edges fall among the pegs.
+
+So once per spin, while the wheel is turning at full speed and the flapper is
+not touching anything, the whole peg ring is moved to a new random phase. At
+two turns a second, under motion blur, a shift of a few degrees in a ring of
+identical, evenly spaced pins is invisible; the gaps then fall somewhere new
+relative to the slices and the resting angle is uniform over the full circle.
+`uniformity_test()` and `weight_test()` measure exactly that.
 
 WHY IT CANNOT BE PREDICTED
 ==========================
-Three separate mechanisms, and they are not equally strong, so it is worth
-being precise:
-
-1. The machine is drawn fresh every spin from the OS cryptographic pool: hand
-   torque and duration, direction, bearing friction, air drag, viscous drag,
-   flapper stiffness, peg phase. Nobody knows the wheel they are watching.
+1. The push and the machine are drawn fresh every spin from the OS
+   cryptographic pool.
 2. A continuous Ornstein-Uhlenbeck bearing-noise torque is resampled every
-   substep from a stream seeded with 256 bits of real entropy. Re-running the
-   *identical* machine with a fresh draw of that noise moves the landing point
-   by tens of degrees. Most of the result is decided after the wheel is let go.
-3. The peg collisions make it chaotic in the strict sense. Each strike's
-   impulse depends on exactly where the peg was and exactly how the arm was
-   moving, and feeds back into both, so a difference in the release grows
-   exponentially across the ~550 strikes in a spin.
+   substep from a stream seeded with 256 bits of real entropy.
+3. The peg collisions make it chaotic in the strict sense: each strike depends
+   on exactly where the peg was and how the arm was moving, and feeds back
+   into both, so any difference in the release grows across hundreds of
+   strikes.
 
-`measure_chaos()` reports 2 and 3 separately so both can be checked rather than
-taken on trust, and the Wheel page runs it on a button.
-
-FAIRNESS
-========
-A flapper strong enough to stop the wheel also quantises where it can rest — to
-the gaps between pegs. On a real wheel the pegs are fixed relative to the
-artwork, so those gaps fall on the same slices every time and quietly distort
-the odds; it is why casinos align pegs to slice boundaries.
-
-So the peg ring's phase is re-rolled every spin. The gaps land somewhere
-different relative to the slices each time, and the resting angle stays uniform
-over the whole circle. It is invisible: evenly spaced identical pegs rotated by
-a random offset look exactly the same, and the renderer applies the same offset,
-so what is on screen is what is being solved.
-
-`uniformity_test()` chi-square tests the landing angle and `weight_test()` the
-per-slice hit rate against the configured chance weights.
+`measure_chaos()` reports 2 and 3 separately.
 
 RELIABILITY
 ===========
 `launch()` always starts and never refuses. `advance()` is bounded per call so
-a late frame cannot lock the UI thread. The spin cannot outlive
+a late frame cannot lock the UI thread. A spin cannot outlive
 `spin_time_limit`: a brake ramps in near the end and `force_settle()` is the
-backstop, and a non-finite solver state is caught explicitly rather than left to
-spin forever.
+backstop, and a non-finite solver state is caught explicitly.
 
-If pymunk is missing the module falls back to an equivalent hand-written
-integrator so the app still runs, and the Wheel page says which one is active.
+Works with pymunk 6.x and 7.x (their collision-callback APIs differ). If
+pymunk is missing the module falls back to a hand-written integrator so the
+app still runs, and the Wheel page says which one is active.
 """
 
 from __future__ import annotations
@@ -125,12 +130,17 @@ WHEEL_MOMENT = 0.5 * WHEEL_MASS * WHEEL_RADIUS ** 2        # 5.625 kg.m^2
 PEG_RING = 0.70                 # m   radius the pegs sit on
 PEG_RADIUS = 0.014              # m   14 mm pins
 
-FLAPPER_LENGTH = 0.22           # m
+# The flapper's tip reaches about 2 cm in among the pegs, the way a real one
+# does. An earlier geometry reached 8 cm in: the arm then swept across almost
+# two peg gaps as it deflected, rode over the tops of the pegs in the final
+# crawl, and when the wheel stopped it shoved it back three pegs' worth.
+FLAPPER_LENGTH = 0.21           # m
 FLAPPER_MASS = 0.030            # kg  a light leather tongue
 FLAPPER_MOMENT = FLAPPER_MASS * FLAPPER_LENGTH ** 2 / 3.0  # rod about its end
-FLAPPER_PIN_GAP = 0.14          # m   how far above the peg ring it is pinned
+FLAPPER_PIN_GAP = 0.19          # m   how far above the peg ring it is pinned
 FLAPPER_PIN_Y = PEG_RING + FLAPPER_PIN_GAP
 FLAPPER_LIMIT = 1.0             # rad of travel either side of hanging down
+FLAPPER_THICKNESS = 0.005       # m   radius of the arm's collision segment
 GRAVITY = 9.81                  # m/s^2
 
 # Fractions of the wheel radius, for the renderer. Everything above is metres;
@@ -139,8 +149,6 @@ PEG_RING_FRAC = PEG_RING / WHEEL_RADIUS
 PEG_RADIUS_FRAC = PEG_RADIUS / WHEEL_RADIUS
 FLAPPER_PIN_FRAC = FLAPPER_PIN_Y / WHEEL_RADIUS
 FLAPPER_LENGTH_FRAC = FLAPPER_LENGTH / WHEEL_RADIUS
-
-UNITY_TORQUE_DIVISOR = 60.0     # legacy inspector numbers -> deg/s^2
 
 # Substep tiers. A peg of radius PEG_RADIUS on the PEG_RING subtends
 # 2*PEG_RADIUS/PEG_RING = 0.040 rad, and the rim must not advance more than
@@ -156,11 +164,34 @@ _OMEGA_LO = 3.0                 # rad/s  (~0.5 rev/s)
 
 _DEG = math.pi / 180.0
 _RAD = 180.0 / math.pi
+_TAU = 2.0 * math.pi
 
 # The wheel is at rest when it is below this for a continuous window. 0.03 rad/s
 # is 1.7 deg/s — about a millimetre a second at the rim, which is not moving.
+# The flapper has to have stopped swinging too, or a wheel resting against a
+# peg that is about to be pushed back would be called "stopped" mid-rock.
 _REST_OMEGA = 0.03              # rad/s
+_FLAPPER_REST_OMEGA = 0.8       # rad/s
 _REST_WINDOW = 0.30             # s
+
+# The wheel can come to a stop with the flapper bent hard against a peg, its
+# spring pushing the wheel backwards a little less than the bearing's static
+# friction can hold. Physically legal, but on a real machine it never lasts:
+# the frame vibrates, and vibration lowers static friction (dither), so the
+# flapper wins and rolls the wheel back into the gap. While the arm is bent past
+# this angle with the wheel nearly still, the bearing's grip is reduced to that
+# fraction. No randomness is involved: the flapper's own push decides the way.
+# Backward travel (rad) that counts as a visible rock-back for the spin report.
+_ROCK_BACK = 1.5 * _DEG
+
+_PERCH_ANGLE = 0.30             # rad (~17 deg)
+_PERCH_GRIP = 0.0               # static friction left under dither (none)
+_PERCH_PATIENCE = 3.0           # s; past this, accept it as it stands
+_PERCH_SHAKE = 0.3              # N.m, the vibration's spread per substep
+
+# Clearance used when moving the peg ring mid-spin: no peg may be placed this
+# close to the flapper arm, so the move can never shove the arm or the wheel.
+_REPHASE_CLEARANCE = PEG_RADIUS + FLAPPER_THICKNESS + 0.004
 
 
 class SpinProfile:
@@ -179,8 +210,14 @@ class SpinProfile:
     def __repr__(self) -> str:                    # pragma: no cover - debugging
         return (f"<SpinProfile dir={self.direction:+d} "
                 f"hand={self.hand_torque:.0f}N.m x{self.push_time:.2f}s "
-                f"target={self.target_omega / (2 * math.pi):.2f}rev/s "
+                f"target={self.target_omega / _TAU:.2f}rev/s "
                 f"bearing={self.bearing_torque:.2f}N.m pegs={self.peg_count}>")
+
+    def copy(self) -> "SpinProfile":
+        twin = SpinProfile()
+        for slot in SpinProfile.__slots__:
+            setattr(twin, slot, getattr(self, slot))
+        return twin
 
 
 def _f(ws, name: str, default: float) -> float:
@@ -198,12 +235,14 @@ def _i(ws, name: str, default: int) -> int:
 
 
 def draw_profile(ws) -> SpinProfile:
-    """Build one spin's machine out of the OS cryptographic pool."""
+    """Build one spin's push and machine out of the OS cryptographic pool.
+
+    Note what is NOT here: anything to do with slices, chances or a target
+    angle. The physics never knows what is painted on the wheel.
+    """
     p = SpinProfile()
 
-    # Which way it goes. A real wheel gets shoved either way; the original port
-    # inherited Unity's always-negative torque and then dropped the sign, so it
-    # spun clockwise every single time.
+    # Which way it goes. A real wheel gets shoved either way.
     p.direction = 1 if entropy.random() < 0.5 else -1
 
     # No two spins load the bearing quite the same way.
@@ -241,19 +280,21 @@ def draw_profile(ws) -> SpinProfile:
 
     # ---- the peg ring --------------------------------------------------------
     p.peg_count = max(12, min(120, _i(ws, "peg_count", 48)))
+    # Where the ring moves to mid-spin (see "FAIRNESS" above).
     p.peg_phase = entropy.uniform(0.0, 360.0)
 
     # ---- the flapper ---------------------------------------------------------
     # Soft enough to be flicked aside by a peg, stiff enough to drop back before
-    # the next one arrives, and — crucially — able to stop the wheel at the very
-    # end. That last barrier is where the chaos lives: whether it clears one more
-    # peg or not is decided by a hair.
+    # the next one arrives, and able to stop the wheel at the very end. That
+    # last barrier is where the chaos lives: whether it clears one more peg or
+    # not is decided by a hair.
     strength = max(0.0, min(1.0, _f(ws, "flapper_strength", 0.5)))
     omega_n = 35.0 + 55.0 * strength
     omega_n = min(omega_n, 0.35 / _STEP_SLOW)     # keep the spring integrable
     p.flapper_stiffness = FLAPPER_MOMENT * omega_n * omega_n
     critical = 2.0 * math.sqrt(max(1e-12, p.flapper_stiffness * FLAPPER_MOMENT))
-    p.flapper_damping = critical * entropy.uniform(0.18, 0.45)
+    # Leather is lossy: well damped, so it does not ring between pegs.
+    p.flapper_damping = critical * entropy.uniform(0.45, 0.85)
     p.elasticity = entropy.uniform(0.10, 0.35)
 
     # ---- guaranteed to finish ------------------------------------------------
@@ -267,17 +308,64 @@ def draw_profile(ws) -> SpinProfile:
     return p
 
 
+def peg_angles(count: int, phase: float) -> List[float]:
+    """Where to DRAW the pegs: face-local angles in degrees, clockwise from the
+    top, for a wheel face drawn at rotation zero and turned clockwise by the
+    wheel angle.
+
+    The solver keeps the pegs in Chipmunk's frame — counter-clockwise from +x,
+    y up — and the screen is clockwise from the top, y down. Converting one to
+    the other is a reflection, not a rotation, so the drawn ring is
+    90 - phase - i * spacing. Drawing it as phase + i * spacing (as the old
+    renderer did) put every drawn peg up to half a spacing away from the one
+    the flapper was actually hitting.
+    """
+    count = max(1, int(count))
+    spacing = 360.0 / count
+    return [(90.0 - phase - i * spacing) % 360.0 for i in range(count)]
+
+
+def _install_hit_handler(space, callback):
+    """Call `callback(arbiter)` at the start of every contact.
+
+    pymunk 7 replaced `add_default_collision_handler()` with
+    `Space.on_collision()`, and its begin callback no longer returns a value.
+    A build that only spoke one of them crashed on the other the moment a spin
+    started, so both are supported.
+    """
+    if hasattr(space, "on_collision"):                  # pymunk >= 7
+        def begin7(arbiter, _space, _data):
+            callback(arbiter)
+        space.on_collision(None, None, begin=begin7)
+        return
+
+    handler = space.add_default_collision_handler()     # pymunk 6.x
+
+    def begin6(arbiter, _space, _data):
+        callback(arbiter)
+        return True
+    handler.begin = begin6
+
+
 # ================================================================ the simulator
 class _PymunkSim:
-    """The real thing: a Chipmunk2D space with a pinned disc, a ring of pegs and
-    a gravity-hung flapper."""
+    """The real thing: a Chipmunk2D space with a pinned disc on a friction
+    bearing, a ring of pegs and a gravity-hung flapper. Built once, kept for
+    every spin."""
 
     backend = "pymunk"
 
-    def __init__(self):
+    def __init__(self, peg_phase: float = 0.0):
         self.space = None
         self.wheel = None
         self.flapper = None
+        self.arm = None
+        self._bearing = None
+        self._spring = None
+        self._pegs: list = []
+        self.peg_count = 0
+        # Body-local angle of peg 0, degrees, Chipmunk frame (CCW from +x).
+        self.peg_phase = float(peg_phase) % 360.0
         self.profile: Optional[SpinProfile] = None
         self.angle = 0.0            # degrees, clockwise, 0..360
         self.omega = 0.0            # deg/s, clockwise positive
@@ -287,6 +375,7 @@ class _PymunkSim:
         self.strikes = 0
         self.settled = True
         self.blew_up = False
+        self.rocked_back = False    # reversed against the flapper at the end
         # Set to a list by the renderer to receive (time, impact m/s) for every
         # peg strike — the click track. None (the default) records nothing, so
         # the thousands of spins in the self test cost no memory.
@@ -296,12 +385,16 @@ class _PymunkSim:
         self._push_left = 0.0
         self._still_for = 0.0
         self._leftover = 0.0
+        self._rephase_to: Optional[float] = None
+        self._rephase_min = 0.0
+        self._perched_for = 0.0
+        self._back = 0.0
 
     # ------------------------------------------------------------------ build
     def _build(self, p: SpinProfile):
         space = pymunk.Space()
         space.gravity = (0.0, -GRAVITY)
-        space.iterations = 14
+        space.iterations = 16
         static = space.static_body
 
         wheel = pymunk.Body(WHEEL_MASS, p.inertia)
@@ -310,37 +403,35 @@ class _PymunkSim:
         # Pinned at its centre of mass, so gravity applies no torque to it and
         # the disc is free to rotate and nothing else.
         space.add(pymunk.PivotJoint(static, wheel, (0.0, 0.0), (0.0, 0.0)))
-
-        # Pegs, left at mass 0 so they collide without disturbing the disc's
-        # moment of inertia.
-        for i in range(p.peg_count):
-            a = 2.0 * math.pi * i / p.peg_count + p.peg_phase * _DEG
-            peg = pymunk.Circle(wheel, PEG_RADIUS,
-                                (math.cos(a) * PEG_RING, math.sin(a) * PEG_RING))
-            peg.elasticity = p.elasticity
-            peg.friction = 0.30
-            space.add(peg)
+        # The bearing's dry friction: a motor that tries to hold the wheel
+        # still with at most `bearing_torque`. Chipmunk solves it together with
+        # the peg contacts, so it slows a turning wheel by exactly that torque
+        # and holds a stopped one only as hard as a real bearing could.
+        bearing = pymunk.SimpleMotor(static, wheel, 0.0)
+        bearing.max_force = p.bearing_torque
+        space.add(bearing)
 
         pin = (0.0, FLAPPER_PIN_Y)
         flapper = pymunk.Body(FLAPPER_MASS, FLAPPER_MOMENT)
         flapper.position = pin
         space.add(flapper)
         space.add(pymunk.PivotJoint(static, flapper, pin, (0.0, 0.0)))
-        arm = pymunk.Segment(flapper, (0.0, 0.0), (0.0, -FLAPPER_LENGTH), 0.005)
+        arm = pymunk.Segment(flapper, (0.0, 0.0), (0.0, -FLAPPER_LENGTH),
+                             FLAPPER_THICKNESS)
         arm.elasticity = p.elasticity
         arm.friction = 0.25
         space.add(arm)
-        space.add(pymunk.DampedRotarySpring(
-            static, flapper, 0.0, p.flapper_stiffness, p.flapper_damping))
+        spring = pymunk.DampedRotarySpring(static, flapper, 0.0,
+                                           p.flapper_stiffness,
+                                           p.flapper_damping)
+        space.add(spring)
         # Without a travel limit the pegs bat the arm right around its pivot —
         # measured at 21 radians, three and a half full turns — and a
         # windmilling arm presents no barrier to climb.
         space.add(pymunk.RotaryLimitJoint(static, flapper,
                                           -FLAPPER_LIMIT, FLAPPER_LIMIT))
 
-        self.strikes = 0
-
-        def _on_hit(arbiter, spc, data):
+        def _on_hit(arbiter):
             self.strikes += 1
             hits = self.hits
             if hits is None:
@@ -352,9 +443,9 @@ class _PymunkSim:
                 points = arbiter.contact_point_set.points
                 body_a, body_b = arbiter.bodies
                 if points:
-                    p = points[0].point_a
-                    rel = (body_b.velocity_at_world_point(p)
-                           - body_a.velocity_at_world_point(p))
+                    pt = points[0].point_a
+                    rel = (body_b.velocity_at_world_point(pt)
+                           - body_a.velocity_at_world_point(pt))
                     n = arbiter.normal
                     speed = abs(rel.x * n.x + rel.y * n.y)
                 else:
@@ -363,9 +454,88 @@ class _PymunkSim:
                 speed = abs(wheel.angular_velocity) * PEG_RING
             if len(hits) < 512:
                 hits.append((self.elapsed, speed))
-        space.on_collision(None, None, begin=_on_hit)
+        _install_hit_handler(space, _on_hit)
 
-        self.space, self.wheel, self.flapper = space, wheel, flapper
+        self.space, self.wheel, self.flapper, self.arm = space, wheel, flapper, arm
+        self._bearing, self._spring = bearing, spring
+        self._pegs = []
+        self.peg_count = 0
+        self.wheel.angle = -self.angle * _DEG
+        self.peg_count = p.peg_count
+        # A brand-new machine: the flapper hangs straight down. Never build the
+        # ring with a peg inside the arm, or the very first step would kick
+        # them apart.
+        phase = self.peg_phase
+        if not self._arm_clear(phase):
+            phase += 180.0 / p.peg_count
+        self._set_pegs(p.peg_count, phase, p.elasticity)
+
+    def _set_pegs(self, count: int, phase: float, elasticity: float):
+        """Put a fresh ring of `count` pegs on the wheel at `phase` degrees."""
+        space = self.space
+        for shape in self._pegs:
+            space.remove(shape)
+        pegs = []
+        base = phase * _DEG
+        for i in range(count):
+            a = _TAU * i / count + base
+            peg = pymunk.Circle(self.wheel, PEG_RADIUS,
+                                (math.cos(a) * PEG_RING, math.sin(a) * PEG_RING))
+            peg.elasticity = elasticity
+            peg.friction = 0.30
+            space.add(peg)
+            pegs.append(peg)
+        self._pegs = pegs
+        self.peg_count = count
+        self.peg_phase = phase % 360.0
+
+    def _configure(self, p: SpinProfile):
+        """This spin's bearing, spring and bounce, on the machine that exists."""
+        self.wheel.moment = p.inertia
+        self._bearing.max_force = p.bearing_torque
+        self._spring.stiffness = p.flapper_stiffness
+        self._spring.damping = p.flapper_damping
+        self.arm.elasticity = p.elasticity
+        for peg in self._pegs:
+            peg.elasticity = p.elasticity
+
+    def _arm_clear(self, phase: float) -> bool:
+        """True when no peg of a ring at `phase` would touch the flapper arm."""
+        fa = self.flapper.angle
+        sx, sy = 0.0, FLAPPER_PIN_Y
+        ex = FLAPPER_LENGTH * math.sin(fa)
+        ey = FLAPPER_PIN_Y - FLAPPER_LENGTH * math.cos(fa)
+        dx, dy = ex - sx, ey - sy
+        length2 = dx * dx + dy * dy
+        clear2 = _REPHASE_CLEARANCE * _REPHASE_CLEARANCE
+        lowest = min(sy, ey) - _REPHASE_CLEARANCE
+        base = self.wheel.angle + phase * _DEG
+        step = _TAU / max(1, self.peg_count)
+        for i in range(self.peg_count):
+            a = base + i * step
+            py = math.sin(a) * PEG_RING
+            if py < lowest:
+                continue                     # nowhere near the arm
+            px = math.cos(a) * PEG_RING
+            t = ((px - sx) * dx + (py - sy) * dy) / length2
+            t = 0.0 if t < 0.0 else (1.0 if t > 1.0 else t)
+            qx, qy = sx + t * dx - px, sy + t * dy - py
+            if qx * qx + qy * qy < clear2:
+                return False
+        return True
+
+    def _try_rephase(self):
+        """Move the peg ring to this spin's phase — only while the arm is free
+        of both the old ring and the new one, so the move never touches
+        anything. Otherwise try again on the next substep: the rim moves a
+        third of a degree per substep at full speed, so a window opens within
+        a few milliseconds."""
+        target = self._rephase_to
+        if target is None:
+            return
+        if self._arm_clear(self.peg_phase) and self._arm_clear(target):
+            self._set_pegs(self.peg_count, target, self.profile.elasticity)
+            self._rephase_to = None
 
     # ----------------------------------------------------------------- launch
     def launch(self, ws, profile: Optional[SpinProfile] = None,
@@ -373,18 +543,33 @@ class _PymunkSim:
         """Start a spin. Always succeeds — anything in flight is discarded."""
         p = profile or draw_profile(ws)
         self.profile = p
-        self._build(p)
+        if self.space is None:
+            self._build(p)
+        else:
+            self._configure(p)
+            if self.peg_count != p.peg_count:
+                # The number of pegs was changed in settings. Nothing to hide
+                # this behind; it is a different machine now.
+                self._set_pegs(p.peg_count, self.peg_phase, p.elasticity)
         self._stream = stream if stream is not None else entropy.spin_stream()
-        self.wheel.angle = -self.angle * _DEG        # carry on from where it rests
+        # Carry on from where it rests (keeps the body in step should anything
+        # have parked `angle` directly).
+        self.wheel.angle = -self.angle * _DEG
         self.wheel.angular_velocity = 0.0            # a real wheel starts still
         self.omega = 0.0
         self.elapsed = 0.0
         self.revolutions = 0.0
+        self.strikes = 0
         self._noise = 0.0
         self._push_left = p.push_time
         self._still_for = 0.0
         self._leftover = 0.0
+        self._rephase_to = p.peg_phase
+        self._rephase_min = min(4.0, 0.6 * p.target_omega)
+        self._perched_for = 0.0
+        self._back = 0.0
         self.blew_up = False
+        self.rocked_back = False
         self.settled = False
         if self.hits is not None:
             self.hits.clear()
@@ -395,12 +580,15 @@ class _PymunkSim:
         if self.wheel is not None:
             try:
                 self.wheel.angular_velocity = 0.0
+                if self.profile is not None and self._bearing is not None:
+                    self._bearing.max_force = self.profile.bearing_torque
             except Exception:                              # pragma: no cover
                 pass
         self.omega = 0.0
         self.settled = True
         self._push_left = 0.0
         self._leftover = 0.0
+        self._rephase_to = None
         self._stream = None
 
     # --------------------------------------------------------------- stepping
@@ -457,18 +645,15 @@ class _PymunkSim:
             if slip > 0.0:
                 torque += -p.direction * p.hand_torque * slip
             self._push_left -= h
+        elif self._rephase_to is not None:
+            if speed >= self._rephase_min:
+                self._try_rephase()
+            else:
+                self._rephase_to = None      # too slow to hide it: skip it
 
         torque -= p.viscous * w                          # bearing oil
         torque -= p.quadratic * w * speed                # air
-
-        # Dry friction: constant magnitude, opposing motion. This is what brings
-        # a real wheel to rest in finite time; viscous drag alone only ever
-        # approaches zero.
-        stop_band = p.bearing_torque * h / p.inertia
-        if speed > stop_band:
-            torque -= p.bearing_torque if w > 0.0 else -p.bearing_torque
-        elif speed > 0.0:
-            torque -= w * p.inertia / h                  # cancels exactly
+        # (dry friction is the bearing motor, solved by Chipmunk)
 
         # Bearing noise, scaled by how fast the bearing is turning.
         gain = math.sqrt(speed / 8.0)
@@ -478,10 +663,25 @@ class _PymunkSim:
             + p.noise_sigma * gain * math.sqrt(h) * self._stream.gauss(0.0, 1.0)
         torque += self._noise
 
+        grip = p.bearing_torque
         if self.elapsed > p.brake_after:
             over = self.elapsed - p.brake_after
             torque -= w * p.inertia * over * (0.8 + 0.6 * over)
+            grip *= 1.0 + 3.0 * over
             self._noise *= 0.985
+
+        perched = (self._push_left <= 0.0 and speed < 0.2
+                   and abs(self.flapper.angle) > _PERCH_ANGLE)
+        if perched:
+            self._perched_for += h
+            if self._perched_for < _PERCH_PATIENCE:
+                grip *= _PERCH_GRIP
+                # the vibration itself, zero mean: it only matters when the
+                # flapper's push is exactly balanced on the crown of a peg
+                torque += self._stream.gauss(0.0, _PERCH_SHAKE)
+        else:
+            self._perched_for = 0.0
+        self._bearing.max_force = grip
 
         wheel.torque = torque
         self.space.step(h)
@@ -494,20 +694,26 @@ class _PymunkSim:
         # would sit on SPINNING until someone restarted the app. Checked
         # explicitly rather than hoped away.
         if not (math.isfinite(w) and math.isfinite(raw_angle)):
-            self.force_settle()
-            self.blew_up = True
+            self._recover_from_blowup()
             return True
 
         self.omega = -w * _RAD
         self.angle = raw_angle % 360.0
         self.flapper_angle = self.flapper.angle * _RAD
-        self.revolutions += abs(w) * h / (2.0 * math.pi)
+        self.revolutions += abs(w) * h / _TAU
+        if self._push_left <= 0.0 and w * -p.direction < 0.0:
+            # turning against the push: the flapper is rolling it back
+            self._back += -w * -p.direction * h
+            if self._back > _ROCK_BACK:
+                self.rocked_back = True
 
-        # At rest only after being genuinely still for a continuous window. A
-        # wheel rocking back against the flapper passes through zero speed
-        # repeatedly, and calling any of those moments "stopped" is how it ends
-        # up parked mid-rock with the show already moving on.
-        if abs(w) < _REST_OMEGA:
+        # At rest only after the wheel AND the flapper have been genuinely still
+        # for a continuous window. A wheel rocking back against the flapper
+        # passes through zero speed repeatedly, and calling any of those moments
+        # "stopped" is how it ends up parked mid-rock with the show moving on.
+        if (abs(w) < _REST_OMEGA
+                and abs(self.flapper.angular_velocity) < _FLAPPER_REST_OMEGA
+                and (not perched or self._perched_for >= _PERCH_PATIENCE)):
             self._still_for += h
             if self._still_for >= _REST_WINDOW:
                 self.force_settle()
@@ -519,6 +725,19 @@ class _PymunkSim:
             self.force_settle()
             return True
         return False
+
+    def _recover_from_blowup(self):
+        """The solver went non-finite. Report where the wheel last was and
+        throw the machine away so the next spin starts on a clean one."""
+        self.blew_up = True
+        self.settled = True
+        self.omega = 0.0
+        self._push_left = 0.0
+        self._leftover = 0.0
+        self._rephase_to = None
+        self._stream = None
+        self.space = None            # rebuilt by the next launch()
+        self.flapper_angle = 0.0
 
     def run_to_rest(self, ws, profile=None, stream=None) -> float:
         """Integrate straight to the stop, as fast as Python will go. Used by
@@ -542,7 +761,7 @@ class _AnalyticSim:
 
     backend = "builtin"
 
-    def __init__(self):
+    def __init__(self, peg_phase: float = 0.0):
         self.profile: Optional[SpinProfile] = None
         self.angle = 0.0
         self.omega = 0.0
@@ -552,7 +771,10 @@ class _AnalyticSim:
         self.strikes = 0
         self.settled = True
         self.blew_up = False
+        self.rocked_back = False
         self.hits: Optional[list] = None
+        self.peg_count = 48
+        self.peg_phase = float(peg_phase) % 360.0
         self._stream = None
         self._noise = 0.0
         self._push_left = 0.0
@@ -560,14 +782,22 @@ class _AnalyticSim:
         self._leftover = 0.0
         self._w = 0.0               # rad/s, clockwise positive
         self._peg_slot = 0
+        self._rephase_to: Optional[float] = None
+
+    def _slot(self) -> int:
+        # The same geometry the renderer draws (see peg_angles): a peg is under
+        # the flapper when angle == peg_phase - 90 (mod spacing).
+        spacing = 360.0 / self.peg_count
+        return math.floor((self.angle - self.peg_phase + 90.0) / spacing)
 
     def launch(self, ws, profile=None, stream=None) -> SpinProfile:
         p = profile or draw_profile(ws)
         self.profile = p
         self._stream = stream if stream is not None else entropy.spin_stream()
         self._w = 0.0
-        self._peg_slot = math.floor((self.angle + p.peg_phase)
-                                    / (360.0 / p.peg_count))
+        self.peg_count = p.peg_count
+        self._rephase_to = p.peg_phase
+        self._peg_slot = self._slot()
         if self.hits is not None:
             self.hits.clear()
         self.omega = 0.0
@@ -580,6 +810,7 @@ class _AnalyticSim:
         self._leftover = 0.0
         self.flapper_angle = 0.0
         self.blew_up = False
+        self.rocked_back = False
         self.settled = False
         return p
 
@@ -589,6 +820,7 @@ class _AnalyticSim:
         self.settled = True
         self._push_left = 0.0
         self._leftover = 0.0
+        self._rephase_to = None
         self._stream = None
 
     def advance(self, dt: float) -> bool:
@@ -615,6 +847,12 @@ class _AnalyticSim:
             if slip > 0.0:
                 torque += p.direction * p.hand_torque * slip
             self._push_left -= h
+        elif self._rephase_to is not None:
+            # No geometry to collide with here, so the move is free; done at
+            # full speed for the same reason as in the real solver.
+            self.peg_phase = self._rephase_to % 360.0
+            self._rephase_to = None
+            self._peg_slot = self._slot()
 
         torque -= p.viscous * w
         torque -= p.quadratic * w * speed
@@ -624,19 +862,14 @@ class _AnalyticSim:
         elif speed > 0.0:
             torque -= w * p.inertia / h
 
-        # Peg strikes: a restoring kick each time a peg passes the flapper,
-        # scaled against this spin's dry friction. Using the pymunk spring
-        # constant here would be three orders of magnitude too strong.
-        spacing = 360.0 / p.peg_count
-        phase = ((self.angle - p.peg_phase) % spacing) / spacing
+        # Peg strikes: a resisting kick each time a peg passes the flapper,
+        # scaled against this spin's dry friction.
+        spacing = 360.0 / self.peg_count
+        phase = ((self.angle - self.peg_phase + 90.0) % spacing) / spacing
         kick = math.sin(phase * 2.0 * math.pi)
         if speed > 0.05:
             torque -= math.copysign(p.bearing_torque * 0.5 * abs(kick), w)
-            # one strike per peg crossing, not one per substep near a peg
-            crossed = (abs(w) * _RAD * h) / spacing
-            if phase < crossed or phase > 1.0 - crossed:
-                self.strikes += 1
-        self.flapper_angle = 14.0 * kick
+        self.flapper_angle = -14.0 * kick if w >= 0.0 else 14.0 * kick
 
         gain = math.sqrt(speed / 8.0)
         if gain > 1.0:
@@ -654,15 +887,17 @@ class _AnalyticSim:
         self._w = w
         self.omega = w * _RAD
         self.angle = (self.angle + w * _RAD * h) % 360.0
-        self.revolutions += abs(w) * h / (2.0 * math.pi)
+        self.revolutions += abs(w) * h / _TAU
 
-        # A peg passing under the flapper is a strike, here as in the real
-        # solver — counted on the crossing itself rather than estimated.
-        slot = math.floor((self.angle + p.peg_phase) / spacing)
+        # A peg passing under the flapper is a strike — counted on the
+        # crossing itself rather than estimated.
+        slot = self._slot()
         if slot != self._peg_slot:
             self._peg_slot = slot
-            if speed > 0.05 and self.hits is not None and len(self.hits) < 512:
-                self.hits.append((self.elapsed, speed * PEG_RING * 0.6))
+            if speed > 0.05:
+                self.strikes += 1
+                if self.hits is not None and len(self.hits) < 512:
+                    self.hits.append((self.elapsed, speed * PEG_RING * 0.6))
 
         if abs(w) < _REST_OMEGA:
             self._still_for += h
@@ -684,9 +919,9 @@ class _AnalyticSim:
         return self.angle
 
 
-def new_sim():
+def new_sim(peg_phase: float = 0.0):
     """The best simulator this machine can run."""
-    return _PymunkSim() if HAVE_PYMUNK else _AnalyticSim()
+    return _PymunkSim(peg_phase) if HAVE_PYMUNK else _AnalyticSim(peg_phase)
 
 
 def backend_name() -> str:
@@ -698,133 +933,16 @@ def backend_name() -> str:
 def backend_note() -> str:
     if HAVE_PYMUNK:
         return (f"A 1.5 m, {WHEEL_MASS:.0f} kg wheel "
-                f"(I = {WHEEL_MOMENT:.1f} kg&middot;m&sup2;) on a pivot, with a "
-                f"ring of steel pegs and a {FLAPPER_MASS * 1000:.0f} g flapper "
-                f"hanging on it under gravity. The app sets one torque per "
-                f"substep &mdash; hand, bearing, air, dry friction, noise "
-                f"&mdash; and Chipmunk2D does the rest. Where it lands is not "
-                f"computed anywhere.")
+                f"(I = {WHEEL_MOMENT:.1f} kg&middot;m&sup2;) on a friction "
+                f"bearing, with a ring of steel pegs and a "
+                f"{FLAPPER_MASS * 1000:.0f} g flapper hanging on it under "
+                f"gravity. The app shoves it and sets the drag; Chipmunk2D does "
+                f"the rest. Nothing picks a winner &mdash; the slice under the "
+                f"pointer when it stops is the answer.")
     return ("pymunk is not installed, so the built-in integrator is running "
             "instead. Same torque model and the same kind of stop, but the peg "
             "strikes are modelled rather than solved, so it is less chaotic. "
             "Install it with:  pip install pymunk")
-
-
-# ================================================== draw mode, physically shaped
-class DrawMotion:
-    """The animation draw mode plays once the winner is known.
-
-    It used to be a quintic ease-out: maximum speed at t = 0 (a wheel that
-    teleports to full speed), and a mathematically smooth tail that no real
-    wheel produces. This builds the path the way the physics mode would:
-
-      push      the hand accelerates the wheel over its push time, hardest at
-                first and easing off as the rim catches up with the hand
-      coast     d(omega)/dt = -(dry + viscous*omega + air*omega^2) / I with this
-                spin's own randomly drawn losses — air drag dominates at speed,
-                dry friction in the crawl, so it slows quickly at first and then
-                lingers, exactly the shape of a real coast-down
-      rock      optionally the wheel climbs one more peg, fails, and rolls back
-                against the flapper: a damped return from a small overshoot
-
-    The path is integrated once in real units, then stretched in time and angle
-    so it starts where the wheel is, takes the chosen duration and finishes on
-    the pre-drawn angle exactly. Stretching changes the scale, not the shape.
-    """
-
-    SAMPLES = 600
-
-    def __init__(self, start: float, travel: float, duration: float,
-                 push_time: float, overshoot: float, rng):
-        self.start = float(start)
-        self.direction = 1.0 if travel >= 0 else -1.0
-        self.travel = abs(float(travel))
-        self.overshoot = max(0.0, float(overshoot))
-
-        # damped rock-back: starts at +overshoot with zero velocity, so it joins
-        # the coast without a jump in either position or speed
-        self._zeta = rng.uniform(0.34, 0.48)
-        self._wd = math.pi / rng.uniform(0.30, 0.40)
-        self._wn = self._wd / math.sqrt(1.0 - self._zeta ** 2)
-        if self.overshoot > 0.0:
-            # run until the wobble is below 0.05 degrees, i.e. invisible
-            decay = self._zeta * self._wn
-            self.rock_time = max(0.4, min(1.8, math.log(
-                max(1.0001, self.overshoot / 0.05)) / decay))
-        else:
-            self.rock_time = 0.0
-        self.duration = max(0.6, float(duration))
-        self.main_time = max(0.5, self.duration - self.rock_time)
-
-        # ---- integrate one physical coast-down, in SI units ----------------
-        inertia = WHEEL_MOMENT
-        w0 = rng.uniform(10.0, 14.0)                     # rad/s
-        dry = rng.uniform(0.55, 1.25)
-        visc = rng.uniform(0.20, 0.42)
-        air = rng.uniform(0.013, 0.030)
-        t_push = max(0.15, min(1.2, float(push_time)))
-        ts, th = [0.0], [0.0]
-        t, theta = 0.0, 0.0
-        dt = 1.0 / 400.0
-        # push: omega = w0 * (1 - (1 - t/tp)^2)  -> hardest at first
-        n_push = max(4, int(t_push / dt))
-        for i in range(1, n_push + 1):
-            tt = i * dt
-            u = min(1.0, tt / t_push)
-            w = w0 * (1.0 - (1.0 - u) ** 2)
-            theta += w * dt
-            t = tt
-            ts.append(t)
-            th.append(theta)
-        w = w0
-        guard = 0
-        while w > 0.0 and guard < 400000:
-            guard += 1
-            decel = (dry + visc * w + air * w * w) / inertia
-            w = max(0.0, w - decel * dt)
-            theta += w * dt
-            t += dt
-            ts.append(t)
-            th.append(theta)
-        total_t, total_th = max(1e-6, t), max(1e-6, theta)
-
-        # resample onto a uniform grid of normalised time -> normalised angle
-        self._table = []
-        j = 0
-        for k in range(self.SAMPLES + 1):
-            target = total_t * k / self.SAMPLES
-            while j < len(ts) - 2 and ts[j + 1] < target:
-                j += 1
-            t0, t1 = ts[j], ts[j + 1]
-            f = 0.0 if t1 <= t0 else (target - t0) / (t1 - t0)
-            self._table.append((th[j] + (th[j + 1] - th[j]) * f) / total_th)
-        self._table[-1] = 1.0
-
-    def _main(self, u: float) -> float:
-        u = max(0.0, min(1.0, u))
-        x = u * self.SAMPLES
-        i = min(self.SAMPLES - 1, int(x))
-        f = x - i
-        return self._table[i] + (self._table[i + 1] - self._table[i]) * f
-
-    def angle_at(self, t: float) -> float:
-        """Unwrapped wheel angle (degrees) at `t` seconds into the spin."""
-        span = self.travel + self.overshoot
-        if t < self.main_time:
-            along = span * self._main(t / self.main_time)
-        elif self.rock_time > 0.0 and t < self.main_time + self.rock_time:
-            tau = t - self.main_time
-            env = math.exp(-self._zeta * self._wn * tau)
-            x = self.overshoot * env * (
-                math.cos(self._wd * tau)
-                + (self._zeta * self._wn / self._wd) * math.sin(self._wd * tau))
-            along = self.travel + x
-        else:
-            along = self.travel
-        return self.start + self.direction * along
-
-    def finished(self, t: float) -> bool:
-        return t >= self.main_time + self.rock_time
 
 
 # ============================================================== slice geometry
@@ -868,23 +986,6 @@ def angle_to_index(angle: float, weights: Sequence[float]) -> int:
         if bounds[i][1] > bounds[i][0]:
             return i
     return len(bounds) - 1
-
-
-def index_to_angle(index: int, weights: Sequence[float],
-                   inset: float = 0.5) -> float:
-    """The wheel rotation that parks `index` under the pointer.
-
-    `inset` is where inside the slice to aim, 0..1. Draw mode uses a random
-    value so the wheel does not park on the identical spot every time it picks
-    the same answer — which is how someone spots a pre-drawn result.
-    """
-    bounds = slice_bounds(weights)
-    if not bounds:
-        return 0.0
-    index = max(0, min(len(bounds) - 1, int(index)))
-    lo, hi = bounds[index]
-    target = lo + (hi - lo) * max(0.02, min(0.98, inset))
-    return (360.0 - target) % 360.0
 
 
 # ================================================================ measurements
@@ -986,9 +1087,7 @@ def measure_chaos(ws, trials: int = 24) -> dict:
         a = new_sim()
         a.run_to_rest(ws, profile, entropy.spin_stream(seed))
 
-        nudged = SpinProfile()
-        for slot in SpinProfile.__slots__:
-            setattr(nudged, slot, getattr(profile, slot))
+        nudged = profile.copy()
         nudged.hand_torque = profile.hand_torque * (1.0 + 1e-12)
         b = new_sim()
         b.run_to_rest(ws, nudged, entropy.spin_stream(seed))
