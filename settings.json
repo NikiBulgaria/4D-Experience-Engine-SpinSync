@@ -179,6 +179,10 @@
     "show_pegs": true,
     "text_padding": 0.62,
     "entropy": "system",
+    "tick_sound": true,
+    "tick_volume": 0.7,
+    "motion_blur": true,
+    "rim_lights": true,
     "colors": [
       "#e74c3c",
       "#f39c12",
@@ -191,37 +195,31 @@
     ]
   },
   "esp": {
-    "ip": "10.47.199.169",
+    "ip": "10.71.221.168",
     "port": 4222,
     "heartbeat_rate": 0.5,
-    "failsafe_ms": 4000,
     "send_delay": 0.05,
+    "failsafe_ms": 4000,
     "auto_connect": true,
     "identity_probe": true,
     "relays": [
       {
         "id": "r1",
         "name": "Relay 1",
-        "pin": 38,
+        "pin": 40,
         "on_label": "ON",
         "off_label": "OFF",
-        "test_duration": 3.0
+        "test_duration": 3.0,
+        "lead_ms": 0.0
       },
       {
         "id": "r2",
         "name": "Relay 2",
-        "pin": 39,
+        "pin": 42,
         "on_label": "ON",
         "off_label": "OFF",
-        "test_duration": 3.0
-      },
-      {
-        "id": "r3",
-        "name": "Voltage",
-        "pin": 6,
-        "on_label": "ON",
-        "off_label": "OFF",
-        "test_duration": 3.0
+        "test_duration": 3.0,
+        "lead_ms": 0.0
       }
     ],
     "test_sequence": [
@@ -243,16 +241,6 @@
       {
         "timestamp": 9.0,
         "relay": "r2",
-        "state": false
-      },
-      {
-        "timestamp": 10.0,
-        "relay": "r3",
-        "state": true
-      },
-      {
-        "timestamp": 13.0,
-        "relay": "r3",
         "state": false
       }
     ],
@@ -289,6 +277,9 @@
     "timecode_show_remaining": false,
     "transport_bar": true,
     "transport_autohide": 3.0,
-    "settings_keeps_fullscreen": false
+    "settings_keeps_fullscreen": false,
+    "audio_device": "",
+    "audio_device_name": "",
+    "pause_releases_relays": true
   }
 }
