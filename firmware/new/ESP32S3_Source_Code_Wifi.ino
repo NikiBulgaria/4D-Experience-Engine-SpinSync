@@ -46,7 +46,7 @@ const int   udpPort  = 4222;
 // this the relay inputs float until the first command arrives, and an
 // active-low relay module can click on during boot. List the pins your relays
 // are wired to (must match the ESP page in SpinSync); others are harmless.
-const int BOOT_RELAY_PINS[] = {38, 39, 6};
+const int BOOT_RELAY_PINS[] = {40, 42};
 
 #if HAS_OLED
   #include <Adafruit_GFX.h>

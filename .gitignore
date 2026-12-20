@@ -9,3 +9,4 @@ settings.json.tmp
 # Runtime diagnostics and backups of unreadable settings files
 errors.log
 *.unreadable-*.json
+settings.backup-*.json

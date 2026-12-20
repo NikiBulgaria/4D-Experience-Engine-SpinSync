@@ -287,6 +287,26 @@ without a video. Steps can be re-timed, re-targeted, sorted or cleared.
   console split, are draggable. The console now opens at a sensible height
   instead of covering the page.
 
+## 📂 Loading settings from another file
+
+**⚙ GENERAL → Load…** makes the chosen file the app's own settings: it is
+written into the `settings.json` next to the app, so every later launch starts
+with it. (It used to switch saving over to the loaded file, so the next launch
+quietly came back up on the old settings.)
+
+* The first time, it says these are new settings that will replace the current
+  ones and asks whether to continue, with **Back up the current settings
+  first** ticked. The backup goes to a new file beside the app,
+  `settings.backup-<date>-<time>.json`.
+* Once a backup file exists it does not ask again: it backs the current
+  settings up to a new file on its own every time (so nothing is ever lost),
+  loads the new ones and tells you where the backup went.
+* A file that cannot be read is refused and nothing changes.
+* **Export Copy…** (formerly *Save As…*) writes a copy wherever you like; the
+  app keeps using its own `settings.json`.
+
+Backups are listed in `.gitignore`, so they never show up as changes in Git.
+
 ## ↩️ Undo, redo and per-page reset
 
 Next to **Save Settings** are **RESET PAGE**, **UNDO** and **REDO**. The undo

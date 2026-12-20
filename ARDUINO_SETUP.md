@@ -134,7 +134,7 @@ Unity side.
 Also at the top of the sketch:
 
 ```cpp
-const int BOOT_RELAY_PINS[] = {38, 39, 6};
+const int BOOT_RELAY_PINS[] = {40, 42};
 ```
 
 These pins are driven OFF the moment the board powers up, before WiFi, so an

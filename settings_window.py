@@ -16,6 +16,9 @@ running playback picks it up immediately.
 
 from __future__ import annotations
 
+import glob
+import os
+import shutil
 import time
 from typing import Callable, List, Optional, Tuple
 
@@ -2266,9 +2269,14 @@ class GeneralTab(QWidget):
         root.addWidget(hline())
         root.addWidget(header("CONFIG FILE"))
         row = QHBoxLayout()
-        save_as = QPushButton("Save As\u2026")
+        save_as = QPushButton("Export Copy\u2026")
+        save_as.setToolTip("Write the current settings to a file of your "
+                           "choice. The app keeps using its own settings.json.")
         save_as.clicked.connect(self.save_as_requested.emit)
         load = QPushButton("Load\u2026")
+        load.setToolTip("Load settings from another file. They replace the "
+                        "app's own settings.json (with an optional backup of "
+                        "the old ones) and are used from then on.")
         load.clicked.connect(self.load_requested.emit)
         row.addWidget(save_as)
         row.addWidget(load)
@@ -2676,16 +2684,90 @@ class SettingsWindow(QMainWindow):
             QMessageBox.warning(self, "Save failed", str(ex))
 
     def _save_as(self):
+        """Export a copy. The app's own settings.json stays the file it saves
+        to and starts from: this used to switch every later save over to the
+        exported file, so the next launch quietly came up on old settings."""
         path, _ = QFileDialog.getSaveFileName(
-            self, "Save configuration", self._config_path, "JSON (*.json)")
-        if path:
-            self._config_path = path
-            self.save()
+            self, "Export a copy of the settings", self._config_path,
+            "JSON (*.json)")
+        if not path:
+            return
+        try:
+            self.cfg.save(path)
+        except Exception as ex:                          # noqa: BLE001
+            QMessageBox.warning(self, "Export failed", str(ex))
+            return
+        self.show_log(f"Exported a copy \u2192 {path}   (the app keeps using "
+                      f"{self._config_path})")
+
+    # ---------------------------------------------------- loading another file
+    @staticmethod
+    def _backup_pattern(app_path: str) -> str:
+        root, ext = os.path.splitext(app_path)
+        return f"{root}.backup-*{ext or '.json'}"
+
+    def _existing_backups(self, app_path: str) -> List[str]:
+        return sorted(glob.glob(self._backup_pattern(app_path)))
+
+    @staticmethod
+    def _backup_settings(app_path: str) -> str:
+        """Copy the app's settings.json to settings.backup-<time>.json beside
+        it and return that path ("" if there was nothing to copy)."""
+        if not os.path.isfile(app_path) or os.path.getsize(app_path) <= 2:
+            return ""
+        root, ext = os.path.splitext(app_path)
+        while True:
+            now = time.time()
+            stamp = (time.strftime("%Y%m%d-%H%M%S", time.localtime(now))
+                     + f"-{int(now * 1000) % 1000:03d}")
+            target = f"{root}.backup-{stamp}{ext or '.json'}"
+            if not os.path.exists(target):
+                break
+            time.sleep(0.002)
+        shutil.copy2(app_path, target)
+        return target
+
+    def _confirm_replace(self, source: str, app_path: str) -> Tuple[bool, bool]:
+        """(go ahead, make a backup) for replacing the app's settings."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("Load new settings")
+        box.setText("<b>These are new settings.</b>")
+        box.setInformativeText(
+            f"They come from:\n{source}\n\n"
+            f"They will REPLACE the app's own settings in:\n{app_path}\n\n"
+            f"The current settings will be gone" +
+            (", including changes you have not saved" if self._dirty else "") +
+            ". From now on the app starts with the new ones.\n\n"
+            "Do you want to continue?")
+        check = QCheckBox("Back up the current settings first "
+                          "(to a new file next to settings.json)")
+        check.setChecked(True)
+        box.setCheckBox(check)
+        go = box.addButton("Continue", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(go)
+        box.exec()
+        return box.clickedButton() is go, check.isChecked()
 
     def _load(self):
+        """Load another settings file and make it the app's own.
+
+        The chosen settings are written into the app's settings.json, so they
+        are what every later launch starts with. The first time, this asks
+        first, with an option to back the old settings up to a new file. Once
+        such a backup exists it does not ask again: it backs the current
+        settings up on its own (a new file each time, so nothing is ever lost)
+        and goes ahead.
+        """
+        app_path = AppConfig.default_path()
         path, _ = QFileDialog.getOpenFileName(
-            self, "Load configuration", self._config_path, "JSON (*.json)")
+            self, "Load settings", os.path.dirname(app_path), "JSON (*.json)")
         if not path:
+            return
+        if not os.path.isfile(path) or os.path.getsize(path) <= 2:
+            QMessageBox.warning(self, "Could not load",
+                                f"{path}\n\nis empty. Nothing was changed.")
             return
         loaded = AppConfig.load(path)
         if loaded.load_error:
@@ -2696,20 +2778,56 @@ class SettingsWindow(QMainWindow):
                 f"{path}\n\ncould not be read:\n{loaded.load_error}\n\n"
                 f"Nothing was changed.")
             return
+
+        same_file = (os.path.normcase(os.path.abspath(path))
+                     == os.path.normcase(os.path.abspath(app_path)))
+        backup = ""
+        asked = False
+        if not same_file:
+            if self._existing_backups(app_path):
+                make_backup = True          # done this before: just keep a copy
+            else:
+                asked = True
+                go, make_backup = self._confirm_replace(path, app_path)
+                if not go:
+                    self.show_log("Load cancelled \u2014 nothing was changed.")
+                    return
+            if make_backup:
+                try:
+                    backup = self._backup_settings(app_path)
+                except OSError as ex:
+                    QMessageBox.warning(
+                        self, "Backup failed",
+                        f"The current settings could not be backed up:\n{ex}"
+                        f"\n\nNothing was changed.")
+                    return
+
         self.cfg.playlist[:] = loaded.playlist
         self.cfg.root_questions[:] = loaded.root_questions
         self.cfg.wheel.__dict__.update(loaded.wheel.__dict__)
         self.cfg.esp.__dict__.update(loaded.esp.__dict__)
         self.cfg.ui.__dict__.update(loaded.ui.__dict__)
-        self._config_path = path
+        self._config_path = app_path
         # Rebuild EVERY page, not three of the six. The ESP, Show and General
         # pages used to keep showing the previous configuration after a load,
         # and the next time you touched any field on them that stale value was
         # written straight back over what you had just loaded.
         self._rebuild_pages()
         entropy.set_mode(self.cfg.wheel.entropy)
-        self.show_log(f"Loaded \u2190 {path}")
         self.mark_dirty("load")
+        # Make them the app's settings now, not on the next Save.
+        self.save()
+        note = (f"   Old settings backed up \u2192 {backup}" if backup
+                else ("   (no backup made)" if not same_file else ""))
+        self.show_log(f"Loaded \u2190 {path}   \u2192 now the app's settings "
+                      f"({app_path}).{note}")
+        if not same_file and not asked:
+            QMessageBox.information(
+                self, "New settings loaded",
+                f"New settings were loaded from:\n{path}\n\n"
+                f"They are now the app's settings and will be used on every "
+                f"launch.\n\nThe previous settings were backed up to:\n"
+                f"{backup or '(nothing to back up)'}")
 
     # ------------------------------------------------------------ leave / close
     def _return(self):
